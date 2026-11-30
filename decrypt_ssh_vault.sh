@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Which format the vault is in, and how to open it, is vault-open.sh's single answer
+# rather than this script's own guess — see the header comment in that file. Found
+# beside this script, not relative to the shell's working directory, so running it
+# from elsewhere is the same procedure.
+VAULT_OPEN_LIB="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/vault-open.sh"
+if [[ ! -r "$VAULT_OPEN_LIB" ]]; then
+  echo "vault-open.sh is missing from beside this script; this clone is incomplete." >&2
+  exit 1
+fi
+# shellcheck source=./vault-open.sh
+. "$VAULT_OPEN_LIB"
+
 VAULT_FILE="./id_ed25519.vault"
 OUTPUT_KEY="$HOME/.ssh/kernvex_id_ed25519"
 VAULT_PASS=""
@@ -31,7 +43,10 @@ Usage: ./decrypt_ssh_vault.sh [options]
 Options:
   --vault-file PATH     Encrypted vault file (default: ./id_ed25519.vault)
   --output-key PATH    Output key path (default: ~/.ssh/kernvex_id_ed25519)
-  --vault-pass PASS     Vault password (optional; if omitted, ansible-vault will prompt)
+  --vault-pass PASS     Vault password (optional; if omitted you are prompted).
+                        An ansible-vault mechanism only: age takes its passphrase
+                        interactively and nothing else, so passing this for an age
+                        vault is refused rather than ignored.
   --known-hosts PATH   known_hosts file (default: ~/.ssh/known_hosts)
   --skip-known-hosts    Do not add github.com to known_hosts
   -h, --help             Show help
@@ -67,18 +82,38 @@ if [[ ! -f "$VAULT_FILE" ]]; then
   exit 1
 fi
 
-if ! command -v ansible-vault >/dev/null 2>&1; then
-  echo "ansible-vault not found." >&2
-  if command -v brew >/dev/null 2>&1; then
-    echo "Installing ansible via Homebrew..."
-    if command -v fish >/dev/null 2>&1; then
-      SHELL="$(command -v fish)" export SHELL
-    fi
-    brew install ansible
-  else
-    echo "Install ansible (provides ansible-vault) first." >&2
-    exit 1
-  fi
+# WHICH TOOL THIS VAULT NEEDS, asked of the vault rather than assumed. The old
+# version demanded ansible-vault before it had looked at the file, so an age vault on
+# a machine with no ansible installed a 200 MB dependency it would never call. Only
+# the detected format's tool is required.
+#
+# ansible is auto-installed because that is the format every existing vault is in and
+# the brew path is the one already in use here. `age` is NOT auto-installed: putting
+# it on the machine belongs to the bootstrap script that runs before this one, and a
+# second installer competing for the same job is how two of them end up disagreeing.
+# So a missing `age` refuses by name.
+VAULT_FORMAT="$(vault_format "$VAULT_FILE")" || exit $?
+if ! command -v "$VAULT_FORMAT" >/dev/null 2>&1; then
+  case "$VAULT_FORMAT" in
+    ansible-vault)
+      echo "ansible-vault not found." >&2
+      if command -v brew >/dev/null 2>&1; then
+        echo "Installing ansible via Homebrew..."
+        if command -v fish >/dev/null 2>&1; then
+          SHELL="$(command -v fish)" export SHELL
+        fi
+        brew install ansible
+      else
+        echo "Install ansible (provides ansible-vault) first." >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "$VAULT_FILE is $VAULT_FORMAT ciphertext and \`$VAULT_FORMAT\` is not installed." >&2
+      echo "Install it and re-run; nothing was decrypted." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 mkdir -p "$HOME/.ssh"
@@ -101,11 +136,9 @@ if [[ ! -e "$OUTPUT_KEY" ]]; then
     trap 'rm -f "$VAULT_PASSWORD_FILE"' EXIT
   fi
 
-  if [[ -n "$VAULT_PASSWORD_FILE" ]]; then
-    ansible-vault decrypt "$VAULT_FILE" --output "$OUTPUT_KEY" --vault-password-file "$VAULT_PASSWORD_FILE"
-  else
-    ansible-vault decrypt "$VAULT_FILE" --output "$OUTPUT_KEY"
-  fi
+  # One call for both formats, and one call for both the with- and without-passphrase
+  # shapes: the two branches that used to live here were the same decision made twice.
+  vault_decrypt "$VAULT_FILE" "$OUTPUT_KEY" "$VAULT_PASSWORD_FILE"
 
   chmod 600 "$OUTPUT_KEY" 2>/dev/null || true
 fi

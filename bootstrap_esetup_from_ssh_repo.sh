@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The vault's format, and which tool opens it, come from vault-open.sh beside this
+# script — the same single answer decrypt_ssh_vault.sh uses, so the tool this script
+# installs and the tool that script calls cannot disagree. Script-relative: this runs
+# on a machine where the working directory is whatever the person happened to be in.
+VAULT_OPEN_LIB="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/vault-open.sh"
+if [[ ! -r "$VAULT_OPEN_LIB" ]]; then
+  echo "vault-open.sh is missing from beside this script; this clone is incomplete." >&2
+  exit 1
+fi
+# shellcheck source=./vault-open.sh
+. "$VAULT_OPEN_LIB"
+
 ES_SETUP_URL="https://github.com/kernvex/esetup.git"
 ES_SETUP_DIR="${ESETUP_DIR:-$HOME/kernvex/esetup}"
 VAULT_PASS=""
@@ -42,7 +54,10 @@ Options:
   --esetup-url URL           esetup git URL (default: https://github.com/kernvex/esetup.git)
   --esetup-dir DIR          Where to clone and run esetup (default: ~/kernvex/esetup)
   --output-key PATH         Decrypted private key path (default: ~/.ssh/kernvex_id_ed25519)
-  --vault-pass PASS         ansible-vault password to decrypt id_ed25519.vault (optional)
+  --vault-pass PASS         Passphrase for id_ed25519.vault (optional). An
+                            ansible-vault mechanism only: age takes its passphrase
+                            interactively, so this is refused for an age vault
+                            rather than silently ignored.
   --vault-file PATH         Encrypted vault file (default: ./id_ed25519.vault)
   --skip-decrypt            Skip key decryption step
   --skip-setup              Skip running esetup/setup.sh (still clones)
@@ -99,20 +114,55 @@ ensure_brew() {
   eval "$("${brew_prefix}/bin/brew" shellenv)"
 }
 
-ensure_ansible() {
+# Installs the tool THIS vault needs, which is not necessarily ansible. The old
+# version installed ansible before anything had looked at the file, so an age vault on
+# a machine without ansible pulled in a 200 MB dependency for a call it would never
+# make.
+#
+# Only `ansible-vault` is installed from here. An `age` vault refuses by name instead,
+# because installing `age` belongs to the machine-layer init script that runs before
+# this one, and two installers racing for one tool is how they end up disagreeing
+# about which version is on the machine.
+#
+# NOT skipped under --skip-decrypt, deliberately, and this is the one place the old
+# behaviour is worth keeping rather than tidying. `--skip-decrypt` means this script
+# will not open the vault; it does not mean nothing on the machine ever will. The
+# routed identities carry their own vaults in a private repo, and the step that opens
+# those is a MANUAL one the installer only records — so the person who comes back to it
+# later is the one who would discover the tool missing, at the point where they are
+# typing passphrases from memory. Installing for the format the vault in hand is in
+# costs one brew formula and removes that.
+ensure_vault_tool() {
   if [[ "$SKIP_PREINSTALLED_ANSIBLE" -eq 1 ]]; then
     return 0
   fi
-
-  if command -v ansible-vault >/dev/null 2>&1; then
+  if [[ ! -f "$VAULT_FILE" ]]; then
+    # decrypt_key reports this properly a moment later; nothing to install for a file
+    # that is not there, and guessing a format from its absence is worse than waiting.
     return 0
   fi
 
-  log_info "Installing ansible (provides ansible-vault)..."
-  if command -v fish >/dev/null 2>&1; then
-    SHELL="$(command -v fish)" export SHELL
+  local fmt
+  fmt="$(vault_format "$VAULT_FILE")" || exit $?
+
+  if command -v "$fmt" >/dev/null 2>&1; then
+    return 0
   fi
-  brew install ansible
+
+  case "$fmt" in
+    ansible-vault)
+      log_info "Installing ansible (provides ansible-vault)..."
+      if command -v fish >/dev/null 2>&1; then
+        SHELL="$(command -v fish)" export SHELL
+      fi
+      brew install ansible
+      ;;
+    *)
+      log_error "$VAULT_FILE is $fmt ciphertext and \`$fmt\` is not installed."
+      log_error "Install it and re-run; nothing was decrypted."
+      exit 1
+      ;;
+  esac
 }
 
 ensure_brew_writable() {
@@ -239,7 +289,7 @@ main() {
   ensure_xcode_cli
   ensure_brew
   ensure_brew_writable
-  ensure_ansible
+  ensure_vault_tool
 
   decrypt_key
 
@@ -256,4 +306,11 @@ main() {
   log_info "All steps complete."
 }
 
-main "$@"
+# Only when EXECUTED, never when sourced. Without this guard the one way to reach a
+# single function from a test is to source the file, and sourcing it ran the whole
+# bootstrap: it cloned a repository and started the installer. A script whose smallest
+# testable unit is "clone a repo and install a machine" is a script with no tests, and
+# this change touched the function that decides which decryption tool to install.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
