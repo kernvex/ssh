@@ -1,0 +1,11 @@
+# Feature work happens in a `git worktree` checkout under .worktrees/<short-name>, one
+# per branch, so the primary checkout stays free. A worktree is a second checkout of
+# this repo, and without this line `git status` in the primary one offers the whole of
+# it up — including whatever the branch has decrypted into it.
+/.worktrees/
+
+# A decrypted key, if one is ever written next to the vault instead of into ~/.ssh.
+# This repo's whole purpose is that the key travels ENCRYPTED, so the plaintext name
+# is refused here rather than trusted not to appear.
+/id_ed25519
+/id_ed25519.pub

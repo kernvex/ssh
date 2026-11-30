@@ -30,6 +30,51 @@ Host github.com-kernvex
 
 Then use remotes like `git@github.com-kernvex:kernvex/esetup.git`. The scripts above do **not** require this block.
 
+## Vault formats
+
+The vault is ciphertext in one of two formats, and which one is a fact about the file's own first line:
+
+| first line | format | tool |
+|---|---|---|
+| `$ANSIBLE_VAULT;1.1;AES256` | ansible-vault | `ansible-vault` |
+| `age-encryption.org/v1` | age | `age` |
+| `-----BEGIN AGE ENCRYPTED FILE-----` | age, ASCII-armored | `age` |
+
+`vault-open.sh` is the one place that decision is made. Every script here calls it
+rather than detecting the format for itself, and **only the detected format's tool has
+to be installed** — an `age` vault does not need `ansible` on the machine, which is a
+200 MB dependency for one call. The format is never read from a flag or from the
+filename, so nothing has to be re-encrypted for the second format to start working and
+a vault can change format with nothing else changing.
+
+Anything whose first line is none of the above is **refused before any decryptor is
+reached**. The file that turns up beside a vault by accident is a plaintext private
+key, and the one thing that must never happen to it is being handed to a tool that
+writes its output somewhere else.
+
+`--vault-pass` is an ansible-vault mechanism. `age` takes its passphrase interactively
+and has no file or environment equivalent, so passing `--vault-pass` for an `age` vault
+is refused rather than ignored: a dropped passphrase falls back to a prompt, and a
+prompt inside an unattended run hangs instead of failing.
+
+`vault-open.sh` is the canonical copy. Every other repo that opens an encrypted key
+carries it verbatim, because the first vault on a new machine is opened before any of
+them is cloned — a shared library would not be there yet. Change it here and re-copy;
+`tests/test-vault-format.sh` travels with it, so every copy is checked against one
+contract.
+
+## Tests
+
+```bash
+./tests/run-all.sh
+```
+
+Hermetic: both decryptors are stubs, `PATH` is replaced rather than prepended, `HOME`
+is redirected, stdin is `/dev/null` and the fixture vaults are minted per run. No real
+vault is read, no real key is written, nothing is installed and no packet leaves. A
+suite that prints no footer is a failure whatever it exited with — read the output by
+looking for failures, never by counting successes.
+
 ## Scripts
 
 ### 1) Decrypt only
