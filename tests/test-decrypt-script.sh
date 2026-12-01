@@ -55,7 +55,11 @@ export PROBE_LOG
 # not installed" is an assertion about what the script decided and not about what the
 # machine happened to have.
 BIN="$T/bin"; mkdir -p "$BIN"
-for tool in ansible-vault age brew ssh-keygen ssh-keyscan ssh; do
+# `mktemp` is on this list and NOT on the fenced one below, which is the whole of how
+# "no temporary password file is written" is asserted. Nothing in either script calls
+# it any more; a stub that only logs makes a caller that comes back say so by name,
+# where an absent `mktemp` would only make the run die somewhere unhelpful.
+for tool in ansible-vault age brew ssh-keygen ssh-keyscan ssh mktemp; do
   cat > "$BIN/$tool" <<STUB
 #!/usr/bin/env bash
 set -u
@@ -84,9 +88,9 @@ chmod +x "$BIN"/*
 # in both, so "nothing was installed" is always a statement about the decision and
 # never about brew being unreachable.
 ONLY_AGE="$T/bin-age-only"; mkdir -p "$ONLY_AGE"
-cp "$BIN/age" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$ONLY_AGE/"
+cp "$BIN/age" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$BIN/mktemp" "$ONLY_AGE/"
 ONLY_ANSIBLE="$T/bin-ansible-only"; mkdir -p "$ONLY_ANSIBLE"
-cp "$BIN/ansible-vault" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$ONLY_ANSIBLE/"
+cp "$BIN/ansible-vault" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$BIN/mktemp" "$ONLY_ANSIBLE/"
 
 # THE WHOLE PATH is a stub directory plus this one, which holds a symlink per utility
 # the scripts under test actually call, and nothing else. Prepending to the real PATH
@@ -96,7 +100,7 @@ cp "$BIN/ansible-vault" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/s
 # `bash` is on the list because the stubs' `#!/usr/bin/env bash` shebang resolves the
 # interpreter through PATH.
 UTILS="$T/utils"; mkdir -p "$UTILS"
-for u in bash dirname basename tail mkdir chmod mktemp rm touch grep cat; do
+for u in bash dirname basename tail mkdir chmod rm touch grep cat; do
   p="$(command -v "$u" 2>/dev/null)"
   [ -n "$p" ] || { echo "cannot find \`$u\` to build a fenced PATH"; echo "0 passed, 1 failed"; exit 1; }
   ln -sf "$p" "$UTILS/$u"
@@ -128,6 +132,18 @@ rc_of() {
       /bin/bash "$SCRIPT" --skip-known-hosts "$@" </dev/null >/dev/null 2>&1
     echo $? )
 }
+# The same, without `--skip-known-hosts` injected, for the one case whose subject is
+# the known_hosts path itself. Every other case wants that flag, which is exactly why
+# the branch that reads `--known-hosts` had no test until this one.
+rc_raw() {
+  local stubdir="$1"; shift
+  local home="$T/home-raw-$RANDOM"
+  mkdir -p "$home"
+  ( set +e
+    PATH="$stubdir:$FENCE" HOME="$home" \
+      /bin/bash "$SCRIPT" "$@" </dev/null >/dev/null 2>&1
+    echo $? )
+}
 
 echo "decrypt_ssh_vault.sh"
 
@@ -147,8 +163,11 @@ echo "== an ansible-vault vault still opens exactly as it did =="
 : > "$PROBE_LOG"
 out="$T/key-ansible"
 is  "it succeeds"              "0" "$(rc_of "$BIN" --vault-file "$V/ansible.vault" --output-key "$out")"
-has "through ansible-vault, to the named key path" "$(cat "$PROBE_LOG")" \
-    "CALL ansible-vault decrypt $V/ansible.vault --output $out"
+# The WHOLE log, not a prefix of it. A containment check passes an invocation that
+# carries extra arguments after the ones named — a reinstated `--vault-password-file`
+# among them — so the thing that was deleted could come back under this assertion.
+is  "through ansible-vault, to the named key path, and with nothing else appended" \
+    "CALL ansible-vault decrypt $V/ansible.vault --output $out" "$(cat "$PROBE_LOG")"
 is  "the plaintext lands"      "$PLAIN" "$(cat "$out" 2>/dev/null)"
 hasnt "and age is not called"  "$(cat "$PROBE_LOG")" "CALL age"
 hasnt "nothing is installed"   "$(cat "$PROBE_LOG")" "CALL brew"
@@ -159,8 +178,8 @@ echo "== an age vault opens through the same entry point, no flag given =="
 : > "$PROBE_LOG"
 out="$T/key-age"
 is  "it succeeds"              "0" "$(rc_of "$BIN" --vault-file "$V/age.vault" --output-key "$out")"
-has "through age, input last as age takes it" "$(cat "$PROBE_LOG")" \
-    "CALL age --decrypt --output $out $V/age.vault"
+is  "through age, input last as age takes it, and with nothing else appended" \
+    "CALL age --decrypt --output $out $V/age.vault" "$(cat "$PROBE_LOG")"
 is  "the plaintext lands"      "$PLAIN" "$(cat "$out" 2>/dev/null)"
 hasnt "and ansible-vault is not called" "$(cat "$PROBE_LOG")" "CALL ansible-vault"
 
@@ -184,22 +203,62 @@ is  "and no decryptor ran"     "" "$(grep -c '^CALL ' "$PROBE_LOG" | grep -v '^0
 is  "and no key was written"   "absent" "$([ -e "$out" ] && echo present || echo absent)"
 has "while saying which file"  "$(run "$BIN" --vault-file "$V/not-a-vault.vault" --output-key "$out")" "not-a-vault.vault"
 
-echo "== --vault-pass is an ansible-vault mechanism and says so =="
+echo "== a passphrase cannot be handed to this script at all =="
+# The LOOSENED side of the deletion, and the fixture it runs on is the whole of why it
+# bites. On the ansible-vault vault a re-accepted `--vault-pass` SUCCEEDS and writes a
+# key, so every assertion here flips. On the age vault it would exit non-zero anyway —
+# the shared helper refuses a passphrase file for that format on its own account — so
+# the same case driven there would stay green with the footgun back in place.
 : > "$PROBE_LOG"
-is  "it reaches ansible-vault" "0" \
-    "$(rc_of "$BIN" --vault-file "$V/ansible.vault" --output-key "$T/key-pass" --vault-pass hunter2)"
-has "as a password FILE, never on the command line" "$(cat "$PROBE_LOG")" "--vault-password-file"
-hasnt "so the passphrase itself is in no argv"      "$(cat "$PROBE_LOG")" "hunter2"
+out="$T/key-vault-pass"
+res="$(run "$BIN" --vault-file "$V/ansible.vault" --output-key "$out" --vault-pass hunter2)"
+is  "the flag is refused"       "1" \
+    "$(rc_of "$BIN" --vault-file "$V/ansible.vault" --output-key "$out" --vault-pass hunter2)"
+has "by name, as an unknown argument" "$res" "Unknown arg: --vault-pass"
+is  "and no decryptor ran"      "" "$(grep -c '^CALL ' "$PROBE_LOG" | grep -v '^0$')"
+is  "and no key was written"    "absent" "$([ -e "$out" ] && echo present || echo absent)"
+# The passphrase is the argument after the flag and the refusal prints the flag, so the
+# one thing a refusal must still not do is read the secret back out. Literal, as
+# negative assertions are.
+hasnt "and the passphrase is in nothing it printed" "$res" "hunter2"
 
+echo "== and no temporary password file is minted on any path =="
+# The branch that is gone wrote the passphrase into a file under $TMPDIR and chmod'd
+# it, which is a shorter-lived `ps` with the same readers. `mktemp` is stubbed rather
+# than merely unreachable, so this says what the script decided and not what the fence
+# happened to reach. The succeeding path is asserted too: the file could come back
+# without the flag, fed from an environment variable instead.
 : > "$PROBE_LOG"
-res="$(run "$BIN" --vault-file "$V/age.vault" --output-key "$T/key-age-pass" --vault-pass hunter2)"
-is  "an age vault refuses it rather than ignoring it" "4" \
-    "$(rc_of "$BIN" --vault-file "$V/age.vault" --output-key "$T/key-age-pass2" --vault-pass hunter2)"
-has "explaining that age asks interactively"          "$res" "interactively"
-hasnt "and never echoing the passphrase"              "$res" "hunter2"
+is  "the path that succeeds mints none" "0" \
+    "$(rc_of "$BIN" --vault-file "$V/ansible.vault" --output-key "$T/key-no-tmp")"
+hasnt "no temporary file is created"    "$(cat "$PROBE_LOG")" "CALL mktemp"
+: > "$PROBE_LOG"
+rc_of "$BIN" --vault-file "$V/ansible.vault" --output-key "$T/key-no-tmp2" --vault-pass hunter2 >/dev/null
+hasnt "nor on the path that refuses"    "$(cat "$PROBE_LOG")" "CALL mktemp"
+
+echo "== the flags either side of the deleted one still work =="
+# The TIGHTENED side. `--vault-pass` came out of the middle of that argument loop, and
+# `--known-hosts` beside it was reached by no case at all: `run` and `rc_of` inject
+# `--skip-known-hosts` into every one of them, and `--help` was reached by none. A
+# deletion that took a neighbour with it left this suite green.
+: > "$PROBE_LOG"
+kh="$T/known_hosts"
+is  "--known-hosts is still parsed" "0" \
+    "$(rc_raw "$BIN" --vault-file "$V/ansible.vault" --output-key "$T/key-kh" --known-hosts "$kh")"
+has "and the file it names is the one github.com is looked up in" "$(cat "$PROBE_LOG")" \
+    "CALL ssh-keygen -F github.com -f $kh"
+
+help="$(run "$BIN" --help)"
+is  "--help still exits 0"       "0" "$(rc_of "$BIN" --help)"
+has "listing the vault file"     "$help" "--vault-file"
+has "the output key"             "$help" "--output-key"
+has "and the known_hosts pair"   "$help" "--skip-known-hosts"
+# The README announces the removal and therefore names the flag; the help text is the
+# surface that must no longer advertise it.
+hasnt "while advertising no passphrase flag" "$help" "vault-pass"
 
 echo
-echo "bootstrap_esetup_from_ssh_repo.sh — ensure_vault_tool only"
+echo "bootstrap_esetup_from_ssh_repo.sh — argument handling and the forwarded call"
 
 # SOURCED, which runs its definitions and its argument parsing and nothing else: the
 # script's `main "$@"` is behind a `BASH_SOURCE == $0` guard. That guard is why this
@@ -216,6 +275,24 @@ boot() { # <stub-dir> <vault-file>
     PATH="$stubdir:$FENCE" HOME="$home" \
       /bin/bash -c '. "$1" --vault-file "$2"; ensure_vault_tool' \
         _ "$BOOTSTRAP" "$vault" </dev/null 2>&1 )
+}
+
+# boot_rc, for the cases whose subject is the argument loop rather than a function:
+# that loop runs on `source`, so a refusal is reachable without `main`.
+boot_rc() { # <stub-dir> <args...>
+  local stubdir="$1"; shift
+  local home="$T/home-brc-$RANDOM"; mkdir -p "$home"
+  ( set +e
+    PATH="$stubdir:$FENCE" HOME="$home" \
+      /bin/bash -c 'b="$1"; shift; . "$b" "$@"' _ "$BOOTSTRAP" "$@" </dev/null >/dev/null 2>&1
+    echo $? )
+}
+boot_out() { # the same, printing what it said
+  local stubdir="$1"; shift
+  local home="$T/home-bout-$RANDOM"; mkdir -p "$home"
+  ( set +e
+    PATH="$stubdir:$FENCE" HOME="$home" \
+      /bin/bash -c 'b="$1"; shift; . "$b" "$@"' _ "$BOOTSTRAP" "$@" </dev/null 2>&1 )
 }
 
 : > "$PROBE_LOG"
@@ -252,6 +329,47 @@ hasnt "nothing is installed when the tool is already there" "$(cat "$PROBE_LOG")
       _ "$BOOTSTRAP" "$V/ansible.vault" </dev/null >/dev/null 2>&1 )
 has "--skip-decrypt still installs the tool the vault needs" "$(cat "$PROBE_LOG")" \
     "CALL brew install ansible"
+
+echo "== it takes no passphrase to forward =="
+# The LOOSENED side here. This script's own flag is what put the secret on the command
+# line of the one command a new machine is set up with, and it is gone too.
+res="$(boot_out "$BIN" --vault-file "$V/ansible.vault" --vault-pass hunter2)"
+is  "the flag is refused"              "1" \
+    "$(boot_rc "$BIN" --vault-file "$V/ansible.vault" --vault-pass hunter2)"
+has "by name, as an unknown argument"  "$res" "Unknown arg: --vault-pass"
+hasnt "and the passphrase is in nothing it printed" "$res" "hunter2"
+
+help="$(boot_out "$BIN" --help)"
+is  "--help still exits 0"             "0" "$(boot_rc "$BIN" --help)"
+has "listing the esetup directory"     "$help" "--esetup-dir"
+has "the vault file"                   "$help" "--vault-file"
+has "the output key"                   "$help" "--output-key"
+has "and both skips"                   "$help" "--skip-setup"
+hasnt "while advertising no passphrase flag" "$help" "vault-pass"
+
+echo "== and the call it forwards carries the vault and the key path, and nothing else =="
+# The TIGHTENED side, and the only case that sees the forwarded argv. A STAGED copy,
+# because decrypt_key resolves the decryptor beside the bootstrap rather than through
+# PATH, so a fake decryptor has to be beside a copy of the script. `env -i` because
+# line 20 reads ESETUP_SSH_IDENTITY from the environment: inherited, this machine's own
+# value would decide where the test believes the key goes.
+STAGE="$T/stage"; mkdir -p "$STAGE"
+cp "$BOOTSTRAP" "$ROOT/vault-open.sh" "$STAGE/"
+cat > "$STAGE/decrypt_ssh_vault.sh" <<'D'
+#!/usr/bin/env bash
+{ printf 'CALL decrypt'; for a in "$@"; do printf ' %s' "$a"; done; printf '\n'; } >> "${PROBE_LOG:-/dev/null}"
+D
+chmod +x "$STAGE/decrypt_ssh_vault.sh"
+STAGED_BOOT="$STAGE/$(basename "$BOOTSTRAP")"
+
+: > "$PROBE_LOG"
+( set +e
+  env -i PATH="$BIN:$FENCE" HOME="$T/home-fwd" PROBE_LOG="$PROBE_LOG" \
+    /bin/bash -c 'b="$1"; shift; . "$b" "$@"; decrypt_key' \
+      _ "$STAGED_BOOT" --vault-file "$V/ansible.vault" --output-key "$T/key-fwd" \
+      </dev/null >/dev/null 2>&1 )
+is "exactly the vault and the key path reach the decryptor" \
+   "CALL decrypt --vault-file $V/ansible.vault --output-key $T/key-fwd" "$(cat "$PROBE_LOG")"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

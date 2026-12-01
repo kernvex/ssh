@@ -52,16 +52,35 @@ reached**. The file that turns up beside a vault by accident is a plaintext priv
 key, and the one thing that must never happen to it is being handed to a tool that
 writes its output somewhere else.
 
-`--vault-pass` is an ansible-vault mechanism. `age` takes its passphrase interactively
-and has no file or environment equivalent, so passing `--vault-pass` for an `age` vault
-is refused rather than ignored: a dropped passphrase falls back to a prompt, and a
-prompt inside an unattended run hangs instead of failing.
-
 `vault-open.sh` is the canonical copy. Every other repo that opens an encrypted key
 carries it verbatim, because the first vault on a new machine is opened before any of
 them is cloned — a shared library would not be there yet. Change it here and re-copy;
 `tests/test-vault-format.sh` travels with it, so every copy is checked against one
 contract.
+
+## The passphrase is typed, and `--vault-pass` is gone
+
+**Breaking change.** `decrypt_ssh_vault.sh --vault-pass PASS` and
+`bootstrap_esetup_from_ssh_repo.sh --vault-pass PASS` are **removed**, not deprecated.
+Both scripts refuse the flag by name as an unknown argument, and neither writes a
+temporary password file on any path. A command line carrying it has to drop it, and the
+passphrase is typed at the prompt the decryptor raises. Nothing about either vault
+format changed, so the same vaults still open the same way.
+
+The flag put the passphrase into a running process's `ps` output, where every account
+on the machine can read it, and then into a file on disk for `ansible-vault` to read
+back. Its only caller was a person at a keyboard, because nothing here opens a key
+vault unattended: there is no launchd agent and no CI workflow that does, the private
+identity repo's restore prompts, and `init.sh` refuses to run at all without a
+terminal. What a caller with genuinely no terminal would need, and why it is
+deliberately unused, is in
+[ADDING_AN_IDENTITY.md](ADDING_AN_IDENTITY.md#the-non-interactive-route-and-why-it-is-unused).
+
+One correction belongs with this. `vault-open.sh`'s header, and the paragraph that used
+to stand here, say `age` has no passphrase-file or environment mechanism at all. **That
+claim is wrong**, and it was wrong when it was written. The helper is the canonical copy
+and is carried verbatim, so correcting its header is a change of its own rather than a
+local edit; what replaces the claim is the runbook section linked above.
 
 ## Tests
 
@@ -198,13 +217,9 @@ Run after cloning this repo:
 ./decrypt_ssh_vault.sh
 ```
 
-Default output: `~/.ssh/kernvex_id_ed25519`. Override with `--output-key PATH`.
-
-You can optionally pass a vault password:
-
-```bash
-./decrypt_ssh_vault.sh --vault-pass 'YOUR_PASSWORD_HERE'
-```
+Default output: `~/.ssh/kernvex_id_ed25519`. Override with `--output-key PATH`. It asks
+for the vault's passphrase and there is no argument that supplies one — see
+[the section above](#the-passphrase-is-typed-and---vault-pass-is-gone).
 
 ### 2) Full bootstrap (decrypt + clone + run `esetup`)
 
@@ -217,7 +232,6 @@ Options:
 - `--esetup-url URL` (default: https://github.com/kernvex/esetup.git)
 - `--esetup-dir DIR` (default: ~/kernvex/esetup)
 - `--output-key PATH` (default: ~/.ssh/kernvex_id_ed25519)
-- `--vault-pass PASS` (optional)
 - `--vault-file PATH` (default: ./id_ed25519.vault)
 - `--skip-decrypt`
 - `--skip-setup`
