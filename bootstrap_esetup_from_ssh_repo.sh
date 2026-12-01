@@ -15,9 +15,16 @@ fi
 
 ES_SETUP_URL="https://github.com/kernvex/esetup.git"
 ES_SETUP_DIR="${ESETUP_DIR:-$HOME/kernvex/esetup}"
-VAULT_PASS=""
 VAULT_FILE="./id_ed25519.vault"
 ESETUP_SSH_IDENTITY="${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519}"
+
+# NO PASSPHRASE IS ACCEPTED OR FORWARDED. This is the one command a machine with
+# nothing on it is set up with, so a flag here put the vault's passphrase into the
+# argv of the longest-running process of the whole setup, where `ps` reads it for every
+# account on the box — and then into a temporary file the decryptor wrote for
+# `ansible-vault`. The passphrase is typed at the prompt the decryptor raises. The
+# route an unattended caller would need, and why it is deliberately not wired up, are
+# in ADDING_AN_IDENTITY.md under "The non-interactive route, and why it is unused".
 
 SKIP_DECRYPT=0
 SKIP_RUN_SETUP=0
@@ -54,10 +61,6 @@ Options:
   --esetup-url URL           esetup git URL (default: https://github.com/kernvex/esetup.git)
   --esetup-dir DIR          Where to clone and run esetup (default: ~/kernvex/esetup)
   --output-key PATH         Decrypted private key path (default: ~/.ssh/kernvex_id_ed25519)
-  --vault-pass PASS         Passphrase for id_ed25519.vault (optional). An
-                            ansible-vault mechanism only: age takes its passphrase
-                            interactively, so this is refused for an age vault
-                            rather than silently ignored.
   --vault-file PATH         Encrypted vault file (default: ./id_ed25519.vault)
   --skip-decrypt            Skip key decryption step
   --skip-setup              Skip running esetup/setup.sh (still clones)
@@ -73,7 +76,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --esetup-url) ES_SETUP_URL="$2"; shift 2 ;;
     --esetup-dir) ES_SETUP_DIR="$2"; shift 2 ;;
-    --vault-pass) VAULT_PASS="$2"; shift 2 ;;
     --vault-file) VAULT_FILE="$2"; shift 2 ;;
     --output-key) ESETUP_SSH_IDENTITY="$2"; shift 2 ;;
     --skip-decrypt) SKIP_DECRYPT=1; shift ;;
@@ -208,13 +210,10 @@ decrypt_key() {
     exit 1
   fi
 
+  # Two arguments, both of them paths. Nothing secret crosses this call.
   local args=()
   args+=("--vault-file" "$VAULT_FILE")
   args+=("--output-key" "$ESETUP_SSH_IDENTITY")
-
-  if [[ -n "$VAULT_PASS" ]]; then
-    args+=("--vault-pass" "$VAULT_PASS")
-  fi
 
   "$decrypt_script" "${args[@]}"
 }

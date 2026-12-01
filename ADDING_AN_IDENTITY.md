@@ -353,3 +353,50 @@ Prompting for a password, or failing where the SSH remote succeeded, means the
    and regenerates everything above. Or, without it, repeat Steps 2–4 by hand.
 3. Re-run `auth login` once per identity per CLI. Those tokens are deliberately
    not backed up anywhere.
+
+Every vault in that step is opened by a passphrase someone types. There is no argument
+to either script that supplies one; `--vault-pass` was deleted from both, and the
+section below is the answer to the question that deletion raises.
+
+## The non-interactive route, and why it is unused
+
+This section exists because the sentence it replaces was wrong. That `age` can take a
+passphrase only interactively, with no file or environment equivalent, was written here
+as a fact; it is false, and it was one command away from being falsified. It was carried
+forward rather than checked, which is the failure worth naming — the capability it
+denied had been shipping for about a year by then. So the real answer is recorded here,
+to be re-read rather than re-trusted, and not as permission to use it.
+
+The facts, relayed into this repo rather than established in it:
+
+- `age` v1.3.0 ships a first-party plugin, `age-plugin-batchpass`, which takes the
+  passphrase from `AGE_PASSPHRASE`, or from a file descriptor named by
+  `AGE_PASSPHRASE_FD`.
+- `AGE_PASSPHRASE_FD=3 age -d -j batchpass <vault> 3< <passfile>` is the direct
+  translation of `ANSIBLE_VAULT_PASSWORD_FILE`.
+- On a Homebrew machine it arrives with `age` itself, nothing extra installed. The `age`
+  formula builds every child of `cmd` and `extra` into `bin`, and its own test block
+  runs `age-plugin-batchpass -version`, so `brew install age` puts it on `PATH`. The
+  formula is at 1.3.2. Whether the Ubuntu branch's `age` carries it has not been
+  checked here.
+- A batchpass vault is a plain passphrase vault, not a third format. The plugin writes
+  the standard scrypt stanza, and `age`'s own testdata encrypts a file with
+  `-j batchpass` and then decrypts that same file through an interactive prompt. One
+  vault, either route — so this would not fork the vaults in two.
+- Upstream's own man page puts non-interactive passphrase use at the wrong answer in
+  90% of cases.
+
+**It is deliberately unused, and nothing here implements it.** Nothing in this tree
+opens a key vault unattended. There is no launchd agent and no CI workflow that opens
+one, the private identity repo's restore asks for each passphrase, and `init.sh`
+refuses to run at all without a terminal — that refusal is the first thing it does and
+no flag gets past it. The flag that was deleted therefore had exactly one user: a
+person typing a secret into a command line where `ps` reads it, which is the opposite
+of the thing a non-interactive route is for.
+
+Two things would have to become true before any of the above is worth wiring up. Some
+caller here would have to need a vault opened with no terminal present at all. And the
+passphrase would have to reach that caller from somewhere that is neither a command
+line, nor a file in a repo, nor a shell history — a keychain or a secret manager it can
+read and a person cannot paste. Neither is true today, and if both become true the
+change belongs with whatever created that caller rather than with this page.

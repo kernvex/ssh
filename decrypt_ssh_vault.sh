@@ -15,8 +15,18 @@ fi
 
 VAULT_FILE="./id_ed25519.vault"
 OUTPUT_KEY="$HOME/.ssh/kernvex_id_ed25519"
-VAULT_PASS=""
 KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts"
+
+# THERE IS NO WAY TO SUPPLY THE PASSPHRASE HERE, and that is the interface rather than
+# an omission. It is typed at the prompt the decryptor raises, and nothing else. The
+# flag that used to take it wrote it into a temporary file for `ansible-vault`, which
+# put the secret in this process's argv — readable by `ps` for every account on the
+# machine — and then on disk. Its only caller was a person at a keyboard, because
+# nothing here opens a key vault unattended: there is no launchd agent and no CI
+# workflow that does, the private identity repo's restore prompts, and `init.sh`
+# refuses outright when there is no terminal. The route that would serve an unattended
+# caller, and why it is deliberately not wired up, are in ADDING_AN_IDENTITY.md under
+# "The non-interactive route, and why it is unused".
 
 prompt_yes_no() {
   local msg="$1"
@@ -43,10 +53,6 @@ Usage: ./decrypt_ssh_vault.sh [options]
 Options:
   --vault-file PATH     Encrypted vault file (default: ./id_ed25519.vault)
   --output-key PATH    Output key path (default: ~/.ssh/kernvex_id_ed25519)
-  --vault-pass PASS     Vault password (optional; if omitted you are prompted).
-                        An ansible-vault mechanism only: age takes its passphrase
-                        interactively and nothing else, so passing this for an age
-                        vault is refused rather than ignored.
   --known-hosts PATH   known_hosts file (default: ~/.ssh/known_hosts)
   --skip-known-hosts    Do not add github.com to known_hosts
   -h, --help             Show help
@@ -61,8 +67,6 @@ while [[ $# -gt 0 ]]; do
       VAULT_FILE="$2"; shift 2 ;;
     --output-key)
       OUTPUT_KEY="$2"; shift 2 ;;
-    --vault-pass)
-      VAULT_PASS="$2"; shift 2 ;;
     --known-hosts)
       KNOWN_HOSTS_FILE="$2"; shift 2 ;;
     --skip-known-hosts)
@@ -128,17 +132,10 @@ if [[ -e "$OUTPUT_KEY" ]]; then
 fi
 
 if [[ ! -e "$OUTPUT_KEY" ]]; then
-  VAULT_PASSWORD_FILE=""
-  if [[ -n "$VAULT_PASS" ]]; then
-    VAULT_PASSWORD_FILE="$(mktemp)"
-    chmod 600 "$VAULT_PASSWORD_FILE"
-    printf '%s' "$VAULT_PASS" > "$VAULT_PASSWORD_FILE"
-    trap 'rm -f "$VAULT_PASSWORD_FILE"' EXIT
-  fi
-
-  # One call for both formats, and one call for both the with- and without-passphrase
-  # shapes: the two branches that used to live here were the same decision made twice.
-  vault_decrypt "$VAULT_FILE" "$OUTPUT_KEY" "$VAULT_PASSWORD_FILE"
+  # One call for both formats, and no passphrase file to build: this script writes no
+  # temporary file on any path. The helper's third parameter is left unused on purpose
+  # — see the note beside the defaults above.
+  vault_decrypt "$VAULT_FILE" "$OUTPUT_KEY"
 
   chmod 600 "$OUTPUT_KEY" 2>/dev/null || true
 fi
