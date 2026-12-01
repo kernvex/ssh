@@ -1,0 +1,815 @@
+#!/usr/bin/env bash
+# init.sh, driven end to end against staged copies of this repo.
+#
+#   ./tests/test-init-script.sh        exit 0 = pass
+#
+# NOTHING HERE TOUCHES THE REAL MACHINE, and that is the first thing to read rather
+# than a footnote, because an unmodified `init.sh` run against this machine would:
+#
+#   - install Homebrew, by downloading and running an installer as the live user;
+#   - `brew install age`, or `sudo apt-get install age`;
+#   - read ./id_ed25519.vault, the real encrypted personal bootstrap key;
+#   - write a decrypted private key into the real ~/.ssh.
+#
+# That has already gone wrong once in this repo's history with a different script, so
+# the containment is enforced rather than remembered. Every spawn goes through `spawn`
+# below and nothing else in this file names init.sh, sets HOME, or calls `script`:
+#
+#   - the environment starts from `/usr/bin/env -i`, so an ambient
+#     ESETUP_SSH_IDENTITY cannot point the output key back at the real ~/.ssh even
+#     though HOME has been redirected;
+#   - HOME is a fresh directory under the per-run temp root, and `spawn` ABORTS THE
+#     WHOLE SUITE if it is ever this machine's own home or anything outside that root;
+#   - PATH is REPLACED by a stub directory plus a fenced directory holding one symlink
+#     per utility these scripts call, so the real brew, the real age, the real
+#     ansible-vault and the real curl are unreachable on any machine rather than only
+#     on one where they happen not to be installed;
+#   - the two paths init.sh resolves absolutely — /etc/os-release and the Homebrew
+#     prefix — are redirected to temp paths through the seams init.sh exposes for
+#     exactly that purpose, because a PATH fence does not fence an absolute path;
+#   - init.sh is NEVER run from this repo. Every run is a STAGED COPY under the temp
+#     root, carrying a fixture vault minted here from obvious dummy text, and `spawn`
+#     aborts if the staged directory is the repo. init.sh has no --vault-file flag by
+#     design, so a run of the real file would open the real vault;
+#   - the working directory is a fresh temp directory per run and never inherited,
+#     because tests/run-all.sh cd's to the repo root and the vault-path cases are
+#     precisely the ones a leaked working directory would aim at the real vault;
+#   - every spawn is under a watchdog. A mutation that reintroduces a blocking read
+#     hangs rather than fails, and tests/run-all.sh has no timeout of its own.
+#
+# A terminal is allocated with script(1) rather than faked, because the gate under test
+# is `[ -t 0 ]` and there is no flag to climb over it with — which is the point of the
+# gate. The wrapper's own claim is asserted before anything relies on it.
+#
+# Portability: bash 3.2, the macOS system bash.
+set -uo pipefail
+
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd -P "$HERE/.." && pwd)"
+REAL_HOME="$HOME"
+
+for f in init.sh decrypt_ssh_vault.sh vault-open.sh; do
+  [ -f "$ROOT/$f" ] || { echo "cannot find $f above the tests"; echo "0 passed, 1 failed"; exit 1; }
+done
+
+T="$(cd -P "$(mktemp -d)" && pwd)"
+trap 'rm -rf "$T"' EXIT
+# Command lines are assembled by concatenation for the Linux script(1) form, which
+# takes one string. Whitespace in the temp root would make that assembly wrong in a
+# way that looks like a test failure rather than a harness failure.
+case "$T" in *[[:space:]]*) echo "temp root contains whitespace: $T"; echo "0 passed, 1 failed"; exit 1 ;; esac
+
+PASS=0; FAIL=0
+pass() { PASS=$((PASS+1)); }
+bad()  { FAIL=$((FAIL+1)); printf '  FAIL %s\n    expected: %s\n    actual:   %s\n' "$1" "$2" "$3"; }
+is()   { [ "$2" = "$3" ] && pass || bad "$1" "$2" "$3"; }
+has()  { case "$2" in *"$3"*) pass ;; *) bad "$1" "contains $3" "$2" ;; esac; }
+hasnt(){ case "$2" in *"$3"*) bad "$1" "must not contain $3" "$2" ;; *) pass ;; esac; }
+absent(){ is "$1" "absent" "$([ -e "$2" ] && echo present || echo absent)"; }
+
+PROBE_LOG="$T/probe.log"; : > "$PROBE_LOG"
+
+# ------------------------------------------------------------------------ stubs ---
+# Every external command init.sh and the decrypt script can reach is a stub that LOGS
+# its call. "Nothing was installed" is then an assertion about what the script decided
+# and never about what this machine happened to be missing.
+mk_stubs() { # mk_stubs <dir> <tool>...
+  local d="$1"; shift
+  mkdir -p "$d"
+  local tool
+  for tool in "$@"; do
+    cat > "$d/$tool" <<STUB
+#!/bin/bash
+set -u
+{ printf 'CALL $tool'; for a in "\$@"; do printf ' %s' "\$a"; done; printf '\n'; } >> "\${PROBE_LOG:-/dev/null}"
+STUB
+    chmod +x "$d/$tool"
+  done
+}
+
+# The decryptors do the one thing the wiring is about: read the named input, write the
+# named output. Any other invocation shape exits 2, so a call site that passes its
+# arguments the wrong way round fails rather than passes.
+#
+# A BODY IS APPENDED ONLY TO A STUB THAT IS ALREADY THERE. `cat >>` creates the file
+# otherwise, and bash's `command -v` answers for a file in PATH whether or not it is
+# executable — so a stub directory built to be MISSING `age` would hand every case about
+# an absent `age` an `age` that is present. That is not a theoretical ordering problem:
+# it is what five cases below did before this guard, and they failed by finding no
+# install rather than by finding the wrong one.
+decryptor_bodies() { # <dir>
+  [ -f "$1/ansible-vault" ] && cat >> "$1/ansible-vault" <<'A'
+[ "${1:-}" = decrypt ] || exit 2
+src="${2:-}"; shift 2; out=""
+while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift 2 ;; --vault-password-file) shift 2 ;; *) exit 2 ;; esac; done
+[ -n "$out" ] || exit 2
+tail -n +2 "$src" > "$out"
+A
+  [ -f "$1/age" ] && cat >> "$1/age" <<'G'
+[ "${1:-}" = --decrypt ] || exit 2
+shift; out=""; src=""
+while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift 2 ;; -*) exit 2 ;; *) src="$1"; shift ;; esac; done
+[ -n "$out" ] && [ -n "$src" ] || exit 2
+tail -n +2 "$src" > "$out"
+G
+  return 0
+}
+
+# `brew install age` and `apt-get install age` make `age` appear, in the only place a
+# stub can put it: beside themselves, which is on the fenced PATH. Without that, every
+# install case would end at init.sh's post-install check and the two outcomes
+# "installed it" and "could not install it" would be indistinguishable.
+installer_bodies() { # <dir>
+  [ -f "$1/brew" ] && cat >> "$1/brew" <<'B'
+if [ "${1:-}" = install ]; then
+  d="$(cd -P "$(dirname "$0")" && pwd)"
+  cp "$d/.age-template" "$d/age" 2>/dev/null && chmod +x "$d/age"
+fi
+if [ "${1:-}" = shellenv ]; then printf 'export PATH="%s"\n' "$PATH"; fi
+B
+  [ -f "$1/apt-get" ] && cat >> "$1/apt-get" <<'P'
+if [ "${1:-}" = install ]; then
+  d="$(cd -P "$(dirname "$0")" && pwd)"
+  cp "$d/.age-template" "$d/age" 2>/dev/null && chmod +x "$d/age"
+fi
+P
+  # `sudo` runs what it is given, after logging it. A sudo that only logged would make
+  # every apt-get assertion an assertion about sudo.
+  [ -f "$1/sudo" ] && cat >> "$1/sudo" <<'S'
+exec "$@"
+S
+  return 0
+}
+
+# The full set: a machine with everything already on it.
+BIN="$T/bin"
+mk_stubs "$BIN" ansible-vault age brew apt-get sudo curl ssh-keygen ssh-keyscan ssh uname
+decryptor_bodies "$BIN"
+installer_bodies "$BIN"
+cp "$BIN/age" "$BIN/.age-template"
+
+# A machine with no `age` on it. Everything else is present, including brew and
+# apt-get, so "it installed age" is never confused with "it could not reach brew".
+NO_AGE="$T/bin-no-age"
+mk_stubs "$NO_AGE" ansible-vault brew apt-get sudo curl ssh-keygen ssh-keyscan ssh uname
+decryptor_bodies "$NO_AGE"
+installer_bodies "$NO_AGE"
+cp "$BIN/.age-template" "$NO_AGE/.age-template"
+
+# A machine with neither `age` nor a package manager: a Mac straight out of its box.
+# `curl` is still a stub, so the Homebrew installer is observed and never fetched.
+NO_BREW="$T/bin-no-brew"
+mk_stubs "$NO_BREW" ansible-vault sudo curl ssh-keygen ssh-keyscan ssh uname
+decryptor_bodies "$NO_BREW"
+
+# A PRIVATE COPY OF A MACHINE, for any case where the run can change it. The install
+# stubs put `age` into the directory they live in, so a shared one-sided machine stops
+# being one-sided the moment a case installs into it — and the case that then finds
+# `age` already present fails for a reason that has nothing to do with it. Found by a
+# mutation: removing the terminal gate turned a later install case red, because the run
+# that should have refused installed into the machine the install case was going to use.
+fresh() { # fresh <template-dir> <name> -> prints a private copy
+  local d="$T/bin-$2"
+  cp -R "$1" "$d"
+  printf '%s\n' "$d"
+}
+
+# THE WHOLE PATH is one of the above plus this, which holds a symlink per utility the
+# scripts under test actually call and nothing else. Prepending to the real PATH would
+# not do: every case about a tool being ABSENT would then measure what this machine
+# happens to have, and on a box where `age` installs to /usr/bin those cases would
+# quietly start finding the real binary and passing for the wrong reason.
+FENCE="$T/utils"; mkdir -p "$FENCE"
+for u in bash dirname basename tail head sed grep cat mkdir chmod mktemp rm touch cp ln env printf uname; do
+  p="$(command -v "$u" 2>/dev/null)"
+  [ -n "$p" ] || { echo "cannot find \`$u\` to build a fenced PATH"; echo "0 passed, 1 failed"; exit 1; }
+  ln -sf "$p" "$FENCE/$u"
+done
+# `uname` is on the fence AND in every stub directory. The stub shadows it so a test
+# can say which system it is; the fence copy is there so that a stub directory which
+# deliberately omits a tool still has a working `uname`.
+for d in "$BIN" "$NO_AGE" "$NO_BREW"; do rm -f "$d/uname"; done
+
+# uname_stub <dir> <sysname> [machine] — a `uname` that answers for a chosen system.
+uname_stub() {
+  cat > "$1/uname" <<U
+#!/bin/bash
+case "\${1:-}" in
+  -s) printf '%s\n' "$2" ;;
+  -m) printf '%s\n' "${3:-arm64}" ;;
+  *)  printf '%s\n' "$2" ;;
+esac
+U
+  chmod +x "$1/uname"
+}
+
+# --------------------------------------------------------------- os-release files ---
+# Taken from each series' own base-files package rather than from memory, because the
+# field the detection reads is the one these files disagree about. See the comment in
+# init.sh for which field and why.
+os_release() { # <name> <contents-via-stdin> -> prints the path
+  local p="$T/os-release-$1"
+  cat > "$p"
+  printf '%s\n' "$p"
+}
+OSR_NOBLE="$(os_release noble <<'EOF'
+PRETTY_NAME="Ubuntu 24.04 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+EOF
+)"
+OSR_JAMMY="$(os_release jammy <<'EOF'
+PRETTY_NAME="Ubuntu 22.04 LTS"
+NAME="Ubuntu"
+VERSION_ID="22.04"
+VERSION="22.04 (Jammy Jellyfish)"
+VERSION_CODENAME=jammy
+ID=ubuntu
+ID_LIKE=debian
+UBUNTU_CODENAME=jammy
+EOF
+)"
+OSR_ORACULAR="$(os_release oracular <<'EOF'
+PRETTY_NAME="Ubuntu 24.10"
+NAME="Ubuntu"
+VERSION_ID="24.10"
+VERSION="24.10 (Oracular Oriole)"
+VERSION_CODENAME=oracular
+ID=ubuntu
+ID_LIKE=debian
+UBUNTU_CODENAME=oracular
+LOGO=ubuntu-logo
+EOF
+)"
+OSR_LUNAR="$(os_release lunar <<'EOF'
+PRETTY_NAME="Ubuntu 23.04"
+NAME="Ubuntu"
+VERSION_ID="23.04"
+VERSION="23.04 (Lunar Lobster)"
+VERSION_CODENAME=lunar
+ID=ubuntu
+ID_LIKE=debian
+UBUNTU_CODENAME=lunar
+EOF
+)"
+OSR_BOOKWORM="$(os_release bookworm <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+EOF
+)"
+# CONSTRUCTED, not quoted from a distribution: 24.04's own file with ID changed. Debian
+# above cannot pin the ID check on its own, because it does not call itself LTS either —
+# so a run that stopped reading ID would still turn it away, for the other reason, and
+# the check would be pinned by nothing. This is the shape of an Ubuntu derivative: an ID
+# of its own, `ubuntu` only in ID_LIKE, and LTS in the name it prints. The claim under
+# test is that ID is what decides.
+OSR_DERIVATIVE="$(os_release derivative <<'EOF'
+PRETTY_NAME="Some Derivative 24.04 LTS"
+NAME="Some Derivative"
+VERSION_ID="24.04"
+VERSION="24.04 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=some-derivative
+ID_LIKE="ubuntu debian"
+UBUNTU_CODENAME=noble
+EOF
+)"
+# An os-release that is valid shell and would act if it were sourced instead of parsed.
+# `$(...)` inside a double-quoted value is substituted by `.` and is inert to a parser
+# that only ever reads the text.
+PWNED="$T/pwned"
+OSR_HOSTILE="$(os_release hostile <<EOF
+PRETTY_NAME="Ubuntu 24.04 LTS"
+NAME="Ubuntu"
+ID=ubuntu
+HOME_URL="\$(touch $PWNED)"
+EOF
+)"
+
+# --------------------------------------------------------------------- fixtures ---
+PLAIN='not-a-key: fixture plaintext written by tests/test-init-script.sh'
+DECOY='not-a-key: DECOY plaintext that lives in the working directory'
+
+mint_vault() { # <format> <path> [plaintext]
+  case "$1" in
+    ansible) printf '$ANSIBLE_VAULT;1.1;AES256\n%s\n' "${3:-$PLAIN}" > "$2" ;;
+    age)     printf 'age-encryption.org/v1\n%s\n'     "${3:-$PLAIN}" > "$2" ;;
+    # A file in no format at all, which is what a plaintext key copied in to be
+    # encrypted later looks like. vault-open.sh refuses it before any decryptor is
+    # reached and exits 2 doing so, and 2 is a number init.sh has already spent.
+    garbage) printf '%s\n' "${3:-$PLAIN}" > "$2" ;;
+    none)    : ;;
+  esac
+}
+
+# A stand-in for decrypt_ssh_vault.sh that reports what its standard input was. The real
+# script cannot answer that question: it never looks, and nothing it does afterwards
+# differs. Without this the closed stdin at the call site is asserted by nothing — and
+# it is load-bearing, because the two yes/no prompts in the real script have to take
+# their defaults while the passphrase prompt, which comes off the terminal, must not.
+probe_decryptor() { # <staged dir>
+  cat > "$1/decrypt_ssh_vault.sh" <<'D'
+#!/bin/bash
+{ printf 'CALL decrypt'; for a in "$@"; do printf ' %s' "$a"; done; printf '\n'; } >> "${PROBE_LOG:-/dev/null}"
+if [ -t 0 ]; then
+  printf 'DECRYPT-STDIN-IS-A-TERMINAL\n' >> "${PROBE_LOG:-/dev/null}"
+else
+  printf 'DECRYPT-STDIN-IS-NOT-A-TERMINAL\n' >> "${PROBE_LOG:-/dev/null}"
+fi
+out=""
+while [ $# -gt 0 ]; do case "$1" in --output-key) out="$2"; shift 2 ;; *) shift ;; esac; done
+[ -n "$out" ] || exit 64
+mkdir -p "$(dirname "$out")"
+printf 'probe-decryptor wrote this\n' > "$out"
+exit 0
+D
+  chmod +x "$1/decrypt_ssh_vault.sh"
+}
+
+# stage <name> [format] [plaintext] — a copy of this repo to run init.sh out of.
+# Never the repo itself: init.sh has no --vault-file flag, so the vault beside the
+# real script is the real encrypted personal key.
+stage() {
+  local d="$T/stage-$1"
+  mkdir -p "$d"
+  cp "$ROOT/init.sh" "$ROOT/decrypt_ssh_vault.sh" "$ROOT/vault-open.sh" "$d/"
+  chmod +x "$d/init.sh" "$d/decrypt_ssh_vault.sh"
+  mint_vault "${2:-ansible}" "$d/id_ed25519.vault" "${3:-}"
+  printf '%s\n' "$d"
+}
+
+# ----------------------------------------------------------------------- spawn ---
+# The run counter and the exit code both live in files for the same reason: `spawn` is
+# usually called inside a command substitution, so anything it assigns to a variable is
+# discarded with the subshell.
+RUN_COUNTER="$T/run-counter"; printf '%s' 0 > "$RUN_COUNTER"
+RC_FILE="$T/last-rc"
+rc() { cat "$RC_FILE" 2>/dev/null; }
+# spawn — the only place in this file that runs init.sh. Inputs, all optional but
+# SP_STUBS and SP_STAGE:
+#
+#   SP_STUBS    stub directory prepended to the fence
+#   SP_STAGE    staged copy of this repo to run
+#   SP_CWD      working directory (default: a fresh empty one)
+#   SP_HOME     fake home (default: a fresh one)
+#   SP_OSR      value for the os-release seam (default: a path that does not exist)
+#   SP_PREFIX   value for the Homebrew-prefix seam (default: a path with no brew in it)
+#   SP_TTY      1 = give it a terminal (default), 0 = no terminal
+#   SP_REDIR    1 = the run's own stdout and stderr go to a file, not the terminal
+#   SP_SOURCE   shell to run after SOURCING init.sh, instead of executing it
+#   SP_ARGS     arguments for init.sh
+#
+# Prints the run's combined output. The exit code is read back with `rc`, through a
+# file rather than a variable: every caller here reads the output through a command
+# substitution, which is a subshell, and a variable set inside one is gone by the time
+# the assertion runs — a mistake that makes every exit-code assertion read 0 and pass
+# for runs that refused.
+spawn() {
+  local RUN; RUN=$(( $(cat "$RUN_COUNTER") + 1 )); printf '%s' "$RUN" > "$RUN_COUNTER"
+  local stubs="$SP_STUBS" stage="$SP_STAGE"
+  local cwd="${SP_CWD:-}" home="${SP_HOME:-}"
+  local runner="$T/runner-$RUN.sh" outf="$T/out-$RUN"
+
+  [ -n "$cwd" ]  || { cwd="$T/cwd-$RUN";   mkdir -p "$cwd"; }
+  [ -n "$home" ] || { home="$T/home-$RUN"; mkdir -p "$home"; }
+
+  # The assertions that make every other assertion in this file safe. They abort the
+  # suite rather than failing a case: a spawn that could reach this machine is not a
+  # failing test, it is a test that must not run.
+  if [ "$home" = "$REAL_HOME" ]; then
+    echo "HARNESS REFUSED: the fake home is this machine's own home" >&2; echo "0 passed, 1 failed"; exit 1
+  fi
+  case "$home" in "$T"/*) : ;; *) echo "HARNESS REFUSED: home outside the temp root: $home" >&2; echo "0 passed, 1 failed"; exit 1 ;; esac
+  case "$stage" in "$T"/*) : ;; *) echo "HARNESS REFUSED: stage outside the temp root: $stage" >&2; echo "0 passed, 1 failed"; exit 1 ;; esac
+  if [ "$stage" = "$ROOT" ]; then
+    echo "HARNESS REFUSED: the stage is this repo, whose vault is the real key" >&2; echo "0 passed, 1 failed"; exit 1
+  fi
+
+  {
+    printf 'export HOME=%s\n'   "$home"
+    printf 'export PATH=%s\n'   "$stubs:$FENCE"
+    printf 'export PROBE_LOG=%s\n' "$PROBE_LOG"
+    printf 'export TERM=dumb\n'
+    printf 'export MACHINE_INIT_OS_RELEASE=%s\n'  "${SP_OSR:-$T/no-such-os-release}"
+    printf 'export MACHINE_INIT_BREW_PREFIX=%s\n' "${SP_PREFIX:-$T/no-such-prefix}"
+    # Belt and braces behind `env -i`: if any of the above were ever written wrong,
+    # HOME is unset rather than real, and this refuses either way.
+    printf 'case "$HOME" in %s/*) : ;; *) echo RUNNER-REFUSED-HOME; exit 98 ;; esac\n' "$T"
+    printf 'cd %s || exit 99\n' "$cwd"
+    if [ -n "${SP_SOURCE:-}" ]; then
+      printf '. %s/init.sh\n' "$stage"
+      printf '%s\n' "$SP_SOURCE"
+    elif [ -n "${SP_REDIR:-}" ]; then
+      printf 'exec /bin/bash %s/init.sh %s >%s 2>&1\n' "$stage" "${SP_ARGS:-}" "$T/redirected-$RUN"
+    else
+      printf 'exec /bin/bash %s/init.sh %s\n' "$stage" "${SP_ARGS:-}"
+    fi
+  } > "$runner"
+
+  kill_tree() { # <pid> — depth first, so no child is reparented and missed
+    local p="$1" c
+    for c in $(pgrep -P "$p" 2>/dev/null); do kill_tree "$c"; done
+    kill -9 "$p" 2>/dev/null
+    return 0
+  }
+
+  local inner="/usr/bin/env -i /bin/bash $runner"
+  local line="$inner"
+  if [ "${SP_TTY:-1}" = 1 ]; then
+    case "$(uname -s)" in
+      Darwin) line="script -q /dev/null $inner" ;;
+      *)      line="script -qec '$inner' /dev/null" ;;
+    esac
+  fi
+
+  ( eval "$line" >"$outf" 2>&1 </dev/null ) & local pid=$!
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    [ "$waited" -ge 15 ] && break
+    sleep 1; waited=$((waited+1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    # THE WHOLE TREE, not the subshell. `script` is a grandchild holding the pty open;
+    # killing only its parent leaves it running, and the next case's assertions are then
+    # read off a probe log an abandoned run is still appending to. Asserted by the
+    # harness's own watchdog case below, which is the only reason this is known to work:
+    # the first version of it killed the subshell alone and was never exercised.
+    kill_tree "$pid"
+    wait "$pid" 2>/dev/null
+    printf '%s' 124 > "$RC_FILE"
+    printf 'WATCHDOG: the spawn did not finish; something read from stdin\n' >> "$outf"
+  else
+    wait "$pid"; printf '%s' "$?" > "$RC_FILE"
+  fi
+  # script(1) echoes the pty's own EOT and line discipline into its transcript.
+  tr -d '\004\r' < "$outf"
+}
+
+reset_spawn() {
+  SP_STUBS=""; SP_STAGE=""; SP_CWD=""; SP_HOME=""; SP_OSR=""; SP_PREFIX=""
+  SP_TTY=1; SP_REDIR=""; SP_SOURCE=""; SP_ARGS=""
+  : > "$PROBE_LOG"
+}
+probe() { cat "$PROBE_LOG"; }
+
+echo "init.sh"
+
+echo "== the fence and the harness, asserted rather than assumed =="
+# If any of these is reachable through the fenced PATH alone, every case below about a
+# tool being absent is meaningless — and would pass.
+for tool in age brew apt-get curl ansible-vault; do
+  is "no $tool is reachable through the fence alone" "" \
+     "$(PATH="$FENCE" /bin/bash -c "command -v $tool" 2>/dev/null)"
+done
+
+# And the one-sided machines really are one-sided. This is asserted because the way
+# they stop being one-sided is silent: a `cat >>` that creates the file it meant to
+# append to, or an install case above that left its `age` behind for the next one.
+is "the no-age machine has no age"   "" "$(PATH="$NO_AGE:$FENCE"  /bin/bash -c 'command -v age'  2>/dev/null)"
+is "it does have brew"               "$NO_AGE/brew" \
+   "$(PATH="$NO_AGE:$FENCE" /bin/bash -c 'command -v brew' 2>/dev/null)"
+is "the bare machine has no age"     "" "$(PATH="$NO_BREW:$FENCE" /bin/bash -c 'command -v age'  2>/dev/null)"
+is "nor any brew"                    "" "$(PATH="$NO_BREW:$FENCE" /bin/bash -c 'command -v brew' 2>/dev/null)"
+
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fence)"
+# The pty wrapper's own claim. Everything about the terminal gate rests on it.
+SP_SOURCE='if [ -t 0 ]; then echo HARNESS-TTY-ON-STDIN; fi; if [ -t 1 ]; then echo HARNESS-TTY-ON-STDOUT; fi'
+out="$(spawn)"
+has "the wrapper really gives the run a terminal on stdin" "$out" "HARNESS-TTY-ON-STDIN"
+has "and on stdout"                                        "$out" "HARNESS-TTY-ON-STDOUT"
+
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fence2)"; SP_TTY=0
+SP_SOURCE='if [ -t 0 ]; then echo HARNESS-TTY-ON-STDIN; else echo HARNESS-NO-TTY; fi'
+out="$(spawn)"
+has "and withholds one when asked to" "$out" "HARNESS-NO-TTY"
+
+# The staged copy is a copy. If this ever reads the real vault the whole file is void.
+S="$(stage fixture)"
+is "a staged vault is the fixture and not the real one" "$PLAIN" \
+   "$(tail -n +2 "$S/id_ed25519.vault")"
+
+# The watchdog, fired on purpose. Everything above is written as though a spawn that
+# does not finish becomes a failure rather than a hung runner, and run-all.sh has no
+# timeout of its own, so that claim is worth the fifteen seconds it costs to hold. It is
+# also the only thing that catches the version of the watchdog that kills the subshell
+# and leaves `script` behind — which is what the first draft did, and what would leave
+# an abandoned run appending to the probe log the next case reads its assertions off.
+#
+# IT HANGS ON A sleep AND NOT ON A read, which is itself worth writing down: a `read`
+# under this pty does NOT block. script(1) forwards one EOF from the spawn's /dev/null
+# stdin, so the first `read` returns non-zero and `set -euo pipefail` ends the run. The
+# consequence is that dropping the closed stdin at the delegate's call site would not
+# hang either — which is why that call site is pinned by the stand-in decryptor further
+# down rather than by this.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage watchdog)"
+SP_SOURCE='/bin/sleep 60; echo SHOULD-NEVER-GET-HERE'
+out="$(spawn)"
+is    "a spawn that does not finish is killed"  "124" "$(rc)"
+has   "and says so"                             "$out" "WATCHDOG"
+hasnt "rather than reaching its next line"      "$out" "SHOULD-NEVER-GET-HERE"
+# The grandchild, not the subshell. `script` and what it started are two generations
+# below the process the watchdog holds a pid for.
+is    "and nothing it started is left running"  "" "$(pgrep -f '/bin/sleep 60' 2>/dev/null)"
+
+echo "== a run with no terminal refuses, and leaves nothing behind =="
+# The reason the gate exists: both decryptors read their passphrase from the terminal
+# rather than from stdin, so a run inside a pipe or a CI job gets as far as the
+# passphrase prompt and BLOCKS there — having already installed a package manager and
+# written into ~/.ssh. Refusing first is what makes "no terminal" cost nothing.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" notty)"; SP_STAGE="$(stage notty)"; SP_TTY=0
+SP_HOME="$T/home-notty"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is  "it refuses"                     "2" "$(rc)"
+has "saying it needs a terminal"     "$out" "terminal"
+is  "and nothing at all was called"  "" "$(probe)"
+absent "and no key was written" "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== a run at a terminal whose output is redirected still proceeds =="
+# The tightened side of the same gate. Teeing this script's output into a log is
+# something a person at a keyboard does on purpose, and the prompt they have to answer
+# comes off the terminal and not off stdout. A gate that also demanded a terminal on
+# stdout would refuse that run for nothing.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage redir)"; SP_REDIR=1
+SP_HOME="$T/home-redir"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+is "it succeeds with its own stdout redirected to a file" "0" "$(rc)"
+is "and the key is restored" "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== --help answers without a terminal, and writes nothing =="
+# Help that only works at a terminal cannot be read by the person piping it to a pager
+# to find out why their pipe refused.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage help)"; SP_TTY=0; SP_ARGS="--help"
+SP_HOME="$T/home-help"; mkdir -p "$SP_HOME"
+out="$(spawn)"
+is  "it succeeds"                "0" "$(rc)"
+has "and names its own command"  "$out" "init.sh"
+is  "and called nothing"         "" "$(probe)"
+absent "and wrote no key" "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+
+echo "== which system this is, by the distribution's own statement =="
+# Driven through the sourced function rather than through fifteen spawns of the whole
+# script: the question here is only what `detect_platform` answers, and the end-to-end
+# case below is what pins that `main` asks it.
+PBIN="$T/bin-platform"
+mk_stubs "$PBIN" ansible-vault age brew apt-get sudo curl
+PSTAGE="$(stage platform)"
+platform_of() { # <sysname> [os-release-file]
+  reset_spawn; SP_STUBS="$PBIN"; SP_STAGE="$PSTAGE"; SP_OSR="${2:-}"
+  uname_stub "$PBIN" "$1"
+  SP_SOURCE='if out="$(detect_platform 2>/dev/null)"; then echo "ANSWER=$out"; else echo "REFUSED=$?"; fi'
+  spawn
+}
+has "macOS is macos"                    "$(platform_of Darwin)"                "ANSWER=macos"
+has "Ubuntu 24.04 LTS is ubuntu-lts"    "$(platform_of Linux "$OSR_NOBLE")"    "ANSWER=ubuntu-lts"
+# The case that decides which field is read. 22.04's VERSION does NOT carry `LTS`; its
+# PRETTY_NAME does. Reading VERSION would turn a supported release away here.
+has "Ubuntu 22.04 LTS is ubuntu-lts"    "$(platform_of Linux "$OSR_JAMMY")"    "ANSWER=ubuntu-lts"
+has "Ubuntu 24.10 is refused"           "$(platform_of Linux "$OSR_ORACULAR")" "REFUSED=3"
+has "Ubuntu 23.04 is refused"           "$(platform_of Linux "$OSR_LUNAR")"    "REFUSED=3"
+# ID_LIKE=debian is carried by every Ubuntu and by Debian itself, so matching on it
+# would accept this.
+has "Debian is refused"                 "$(platform_of Linux "$OSR_BOOKWORM")" "REFUSED=3"
+# And an LTS that is not an Ubuntu. This is the only case that pins the ID check: Debian
+# does not call itself LTS, so a run that had stopped reading ID would still refuse it —
+# for the other reason — and leave the check asserted by nothing.
+has "a derivative that calls itself LTS is refused" \
+    "$(platform_of Linux "$OSR_DERIVATIVE")" "REFUSED=3"
+has "a Linux with no os-release is refused" "$(platform_of Linux "$T/nope")"   "REFUSED=3"
+has "FreeBSD is refused"                "$(platform_of FreeBSD)"               "REFUSED=3"
+
+echo "== the os-release file is parsed and never sourced =="
+# It is valid shell, and `. /etc/os-release` is the obvious way to read it. This
+# os-release says it is 24.04 LTS, so a run that sources it is accepted AND has run the
+# command in it: the refusal is the sentinel's absence, not the exit code.
+rm -f "$PWNED"
+out="$(platform_of Linux "$OSR_HOSTILE")"
+has    "it is still read as 24.04 LTS"            "$out" "ANSWER=ubuntu-lts"
+absent "and the command in it did not run"        "$PWNED"
+
+echo "== an unsupported system refuses end to end, and leaves nothing behind =="
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" bsd)"; SP_STAGE="$(stage bsd)"
+SP_HOME="$T/home-bsd"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" FreeBSD
+out="$(spawn)"
+is  "it refuses"                      "3" "$(rc)"
+has "naming what is supported: macOS" "$out" "macOS"
+has "and Ubuntu"                      "$out" "Ubuntu"
+is  "nothing was installed"           "" "$(probe)"
+absent "and no key was written"       "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== a present \`age\` is left alone =="
+# The loosened side of the install rule. An install that ran on every run would replace
+# the decryptor underneath a vault on a run whose purpose was to open it.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage have-age)"
+SP_HOME="$T/home-have-age"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is    "the run succeeds"              "0" "$(rc)"
+has   "and says it left it alone"     "$out" "leaving it alone"
+hasnt "no package manager was asked"  "$(probe)" "CALL brew"
+hasnt "nor apt-get"                   "$(probe)" "CALL apt-get"
+
+echo "== a missing \`age\` is installed, on each supported system =="
+# The tightened side of the same rule.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" mac-no-age)"; SP_STAGE="$(stage mac-no-age)"
+SP_HOME="$T/home-mac-no-age"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is  "on macOS the run succeeds"  "0" "$(rc)"
+has "through Homebrew"           "$(probe)" "CALL brew install age"
+is  "and the key is restored"    "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ubuntu-no-age)"; SP_STAGE="$(stage ubuntu-no-age)"; SP_OSR="$OSR_NOBLE"
+SP_HOME="$T/home-ubuntu-no-age"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is    "on Ubuntu LTS the run succeeds" "0" "$(rc)"
+has   "through apt-get"                "$(probe)" "CALL apt-get install -y age"
+hasnt "and Homebrew is not involved"   "$(probe)" "CALL brew"
+is    "and the key is restored"        "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== a Mac with no package manager either =="
+# The branch that cannot be fenced off with PATH, which is why the prefix is a seam: a
+# test that probed /opt/homebrew would find the real Homebrew on this machine and run a
+# real install.
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" no-brew)"; SP_STAGE="$(stage no-brew)"; SP_PREFIX="$T/empty-prefix"
+SP_HOME="$T/home-no-brew"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+has   "the Homebrew installer is fetched" "$(probe)" "Homebrew/install"
+is    "and with brew still absent it refuses" "4" "$(rc)"
+absent "writing no key"                   "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# Homebrew present at the prefix but not yet on PATH, which is what a machine looks
+# like in the shell that installed it.
+PREFIX_OK="$T/brew-prefix"; mkdir -p "$PREFIX_OK/bin"
+cp "$BIN/.age-template" "$PREFIX_OK/bin/.age-template"
+cat > "$PREFIX_OK/bin/brew" <<'B'
+#!/bin/bash
+{ printf 'CALL brew'; for a in "$@"; do printf ' %s' "$a"; done; printf '\n'; } >> "${PROBE_LOG:-/dev/null}"
+d="$(cd -P "$(dirname "$0")" && pwd)"
+[ "${1:-}" = shellenv ] && printf 'export PATH="%s:%s"\n' "$d" "$PATH"
+[ "${1:-}" = install ] && { cp "$d/.age-template" "$d/age" && chmod +x "$d/age"; }
+exit 0
+B
+chmod +x "$PREFIX_OK/bin/brew"
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" prefix-brew)"; SP_STAGE="$(stage prefix-brew)"; SP_PREFIX="$PREFIX_OK"
+SP_HOME="$T/home-prefix-brew"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+hasnt "a Homebrew at the prefix is used rather than re-installed" "$(probe)" "CALL curl"
+has   "and \`age\` is installed with it" "$(probe)" "CALL brew install age"
+is    "and the key is restored"          "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== the vault is the one beside the script, not the one in the working directory =="
+# `./id_ed25519.vault` is what the older scripts here default to. A file of that name
+# in whatever directory somebody happened to be in is then handed to a decryptor, and
+# the directory a person reading a runbook is in is not a fact anybody checked.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage beside)"
+SP_CWD="$T/cwd-with-decoy"; mkdir -p "$SP_CWD"
+mint_vault ansible "$SP_CWD/id_ed25519.vault" "$DECOY"
+SP_HOME="$T/home-beside"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is    "it succeeds"                        "0" "$(rc)"
+is    "and the key is the vault beside the script" "$PLAIN" \
+      "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+has   "the decryptor was handed that vault" "$(probe)" "$SP_STAGE/id_ed25519.vault"
+hasnt "and never the one in the working directory" "$(probe)" "$SP_CWD/id_ed25519.vault"
+
+echo "== a working directory with no vault in it at all is not a different procedure =="
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage empty-cwd)"
+SP_CWD="$T/cwd-empty"; mkdir -p "$SP_CWD"
+SP_HOME="$T/home-empty-cwd"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+is "it succeeds and restores the key" "$PLAIN" \
+   "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== a second clone elsewhere opens its own vault =="
+# The other side of the same rule. Here the working directory IS the script's directory,
+# so a path resolved against the working directory would pass this; a path resolved
+# against anything else — the home directory, a fixed location, the first clone — fails
+# it. Which is what "beside the script" has to mean to be worth asserting.
+RELOCATED='not-a-key: the plaintext of a SECOND clone, somewhere else entirely'
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage relocated ansible "$RELOCATED")"
+SP_CWD="$SP_STAGE"
+SP_HOME="$T/home-relocated"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+is "the key is that clone's own vault" "$RELOCATED" \
+   "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== a clone with no vault in it says so, and writes nothing =="
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage no-vault none)"
+SP_HOME="$T/home-no-vault"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is     "it refuses"                      "1" "$(rc)"
+has    "naming the path it looked at"    "$out" "$SP_STAGE/id_ed25519.vault"
+is     "and no decryptor ran"            "" "$(grep -c '^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
+absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== either vault format opens through the one entry point =="
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-ansible ansible)"
+SP_HOME="$T/home-fmt-ansible"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+has   "an ansible-vault vault goes to ansible-vault" "$(probe)" \
+      "CALL ansible-vault decrypt $SP_STAGE/id_ed25519.vault --output $SP_HOME/.ssh/kernvex_id_ed25519"
+hasnt "and not to age"                               "$(probe)" "CALL age --decrypt"
+
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-age age)"
+SP_HOME="$T/home-fmt-age"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+has   "an age vault goes to age, with the input last as age takes it" "$(probe)" \
+      "CALL age --decrypt --output $SP_HOME/.ssh/kernvex_id_ed25519 $SP_STAGE/id_ed25519.vault"
+hasnt "and not to ansible-vault"                     "$(probe)" "CALL ansible-vault"
+
+echo "== a key that is already there is left alone =="
+# A second run finishing with the key it already had is the right outcome. Replacing a
+# working key with whatever this clone's vault holds is not, and the overwrite prompt
+# that used to decide it cannot be answered through a closed stdin.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage already)"
+SP_HOME="$T/home-already"; mkdir -p "$SP_HOME/.ssh"
+printf '%s\n' "ALREADY-THERE: a key this run must not touch" > "$SP_HOME/.ssh/kernvex_id_ed25519"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is    "the run succeeds"              "0" "$(rc)"
+is    "the key is untouched"          "ALREADY-THERE: a key this run must not touch" \
+      "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519")"
+hasnt "and no decryptor ran"          "$(probe)" "CALL ansible-vault"
+# The anchor is the one phrase only this branch prints. "leaving it alone" was tried
+# first and pinned nothing, because the message about a present `age` carries it too —
+# so init.sh could stop checking the key at all with this case still green.
+has   "and it says the key was already there" "$out" "the key is already at"
+# What must not have happened is that the decrypt script was reached. It is reached
+# WITHOUT doing damage, because its own overwrite prompt defaults to no on a closed
+# stdin — which is exactly why the absence of damage is not the thing to assert. This
+# is its own success line.
+hasnt "and the decrypt script was never invoked" "$out" "SSH key ready"
+
+echo "== a vault in no format at all fails with this script's own exit code =="
+# The delegate has an exit-code scheme of its own, and three of its numbers are numbers
+# this script has already spent. Its 2 is a file that is not a vault; this script's 2 is
+# "there was no terminal, nothing was attempted". Passing a status through is one
+# character of code and leaves a caller holding a number without knowing whose scheme it
+# belongs to — and the recon gate that comes next reads these codes.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage garbage-vault garbage)"
+SP_HOME="$T/home-garbage"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is     "it refuses with 5, not with the delegate's 2" "5" "$(rc)"
+hasnt  "and does not report that it is done"          "$out" "init: done."
+has    "while reporting the delegate's own status"    "$out" "exited 2"
+absent "and no key was written"                       "$SP_HOME/.ssh/kernvex_id_ed25519"
+is     "and no decryptor was reached"                 "" \
+       "$(grep -c '^CALL age\|^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
+
+echo "== the delegate is run with no terminal on its standard input =="
+# The real decrypt script never looks at its stdin and nothing it does afterwards
+# differs, so this is the one claim about the call site that only a stand-in can answer.
+# It matters because the two yes/no prompts in that script must take their defaults while
+# the passphrase prompt, which comes off the terminal and not off stdin, must not be
+# affected at all.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage stdin-probe)"
+probe_decryptor "$SP_STAGE"
+SP_HOME="$T/home-stdin-probe"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+spawn >/dev/null
+has "the delegate is reached"                     "$(probe)" "CALL decrypt --vault-file"
+has "with nothing on its standard input"          "$(probe)" "DECRYPT-STDIN-IS-NOT-A-TERMINAL"
+is  "and the run itself still had a terminal"     "0" "$(rc)"
+
+echo "== sourcing this file runs nothing =="
+# Asserted under a TERMINAL, because without one the terminal gate would refuse first
+# and "nothing ran, nothing written" would pass for a file whose guard had gone. The
+# sentinel after the `.` is what distinguishes "the guard held" from "the run refused".
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage sourced)"
+SP_HOME="$T/home-sourced"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+SP_SOURCE='echo SOURCED-AND-RETURNED'
+out="$(spawn)"
+has    "sourcing it returns"              "$out" "SOURCED-AND-RETURNED"
+hasnt  "without detecting the system"     "$out" "this is macos"
+hasnt  "nor opening a vault"              "$out" "the key is at"
+is     "nothing at all was called"        "" "$(probe)"
+absent "and no key was written"           "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

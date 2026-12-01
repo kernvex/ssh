@@ -75,7 +75,60 @@ vault is read, no real key is written, nothing is installed and no packet leaves
 suite that prints no footer is a failure whatever it exited with — read the output by
 looking for failures, never by counting successes.
 
+`init.sh` is never run from this clone. Its cases run a staged copy under a temp root
+carrying a fixture vault, from a working directory that is also under that root, with
+the environment started from `env -i` and the two absolute paths it resolves redirected
+through the seams above. The harness aborts the whole suite rather than failing a case
+if the fake home is ever this machine's own, because that is not a failing test — it is
+a test that must not run. It needs `script(1)` to allocate a terminal, because the gate
+under test is a real `[ -t 0 ]` and there is nothing to fake it with.
+
 ## Scripts
+
+### 0) A machine with nothing on it
+
+```bash
+./init.sh
+```
+
+Clone this repo, run that, and the personal bootstrap key is decrypted at
+`~/.ssh/kernvex_id_ed25519`. It detects the system, puts `age` on the machine if `age`
+is not already there, and restores the key. Supported: **macOS**, and **Ubuntu LTS** —
+anything else is refused by name rather than attempted.
+
+Three things about it are worth knowing before you run it:
+
+- **It refuses without a terminal.** The vault's passphrase is typed by a human and is
+  read from the terminal, so a run inside a pipe or a CI job would stop at the prompt
+  having already installed a package manager and a package. The refusal is the first
+  thing that happens, so it costs the machine nothing, and there is no flag to get past
+  it.
+- **It finds its vault beside itself**, never at `./id_ed25519.vault`. Running it from
+  another directory is the same procedure with the same outcome. There is deliberately
+  no option to name a different vault: a clone somewhere else is how you point it at
+  one.
+- **It is the only thing here that installs `age`.** The scripts below refuse by name
+  instead and point at this one, so there is never a second installer disagreeing about
+  which version the machine has. On macOS it installs Homebrew first if there is none,
+  because on a Mac out of its box there is no other way to get a package.
+
+Re-running it is safe: a present `age` is left alone, and a key already at the output
+path is left alone rather than replaced with whatever this clone's vault holds.
+
+Whether an Ubuntu counts as LTS is read from the distribution's own `PRETTY_NAME`, which
+is the only os-release field that carries the word on every LTS release — `VERSION` has
+it on 24.04 and not on 22.04.
+
+| | |
+|---|---|
+| `ESETUP_SSH_IDENTITY` | where the decrypted key goes (default `~/.ssh/kernvex_id_ed25519`) |
+| `MACHINE_INIT_OS_RELEASE` | the os-release file to read (default `/etc/os-release`) |
+| `MACHINE_INIT_BREW_PREFIX` | where Homebrew is, if it is not on `PATH` |
+
+The last two are seams rather than conveniences: they resolve absolute paths, and an
+absolute path is the one thing a test cannot fence off with `PATH`. They are what lets
+the Linux branch and the no-package-manager branch be driven on a machine that is
+neither.
 
 ### 1) Decrypt only
 
