@@ -83,26 +83,41 @@ if the fake home is ever this machine's own, because that is not a failing test 
 a test that must not run. It needs `script(1)` to allocate a terminal, because the gate
 under test is a real `[ -t 0 ]` and there is nothing to fake it with.
 
+The machine probes are stubs too, and the fence is asserted not to reach a single one of
+them: `profiles`, `fdesetup` and the rest read this machine's own state, so the suite
+never runs one. `fdesetup status`'s two answers are quoted from its man page; the two
+enrolment labels are the shape the parser was written against, which is why it matches a
+substring of each label and why a case drives a reworded one. The fixture values are
+obvious fixtures — a `99.9` no release carries, an `example.com` realm — so that a report
+built by echoing a probe's raw output back can be told apart from one built by reading
+it.
+
 ## Scripts
 
 ### 0) A machine with nothing on it
 
 ```bash
-./init.sh
+./init.sh --machine unmanaged
 ```
 
 Clone this repo, run that, and the personal bootstrap key is decrypted at
-`~/.ssh/kernvex_id_ed25519`. It detects the system, puts `age` on the machine if `age`
-is not already there, and restores the key. Supported: **macOS**, and **Ubuntu LTS** —
-anything else is refused by name rather than attempted.
+`~/.ssh/kernvex_id_ed25519`. It detects the system, reads what the machine already is,
+puts `age` on the machine if `age` is not already there, and restores the key.
+Supported: **macOS**, and **Ubuntu LTS** — anything else is refused by name rather than
+attempted.
 
-Three things about it are worth knowing before you run it:
+Four things about it are worth knowing before you run it:
 
+- **Which kind of machine this is, is declared.** `--machine managed` or
+  `--machine unmanaged`, required, with no default, because the two do different things
+  and a guess that lands on the wrong one is invisible in the output of a run that
+  worked. Under `managed` the run prints its verdict and stops, installing nothing
+  and restoring no key.
 - **It refuses without a terminal.** The vault's passphrase is typed by a human and is
-  read from the terminal, so a run inside a pipe or a CI job would stop at the prompt
-  having already installed a package manager and a package. The refusal is the first
-  thing that happens, so it costs the machine nothing, and there is no flag to get past
-  it.
+  read from the terminal, so a run inside a pipe or an unattended runner would stop at
+  the prompt having already installed a package manager and a package. The refusal is
+  the first thing that happens, so it costs the machine nothing, and there is no flag to
+  get past it.
 - **It finds its vault beside itself**, never at `./id_ed25519.vault`. Running it from
   another directory is the same procedure with the same outcome. There is deliberately
   no option to name a different vault: a clone somewhere else is how you point it at
@@ -118,6 +133,51 @@ path is left alone rather than replaced with whatever this clone's vault holds.
 Whether an Ubuntu counts as LTS is read from the distribution's own `PRETTY_NAME`, which
 is the only os-release field that carries the word on every LTS release — `VERSION` has
 it on 24.04 and not on 22.04.
+
+#### What it reads about the machine, and the one declaration it refuses
+
+Before anything is installed, it reports seven facts about the machine as found:
+
+| | |
+|---|---|
+| OS | the version the machine states |
+| enrolment | `detected`, `none detected` or `not determined` |
+| zero-touch provisioning | the same three |
+| disk encryption | `on`, `off` or `not determined` |
+| endpoint agents | whether an extension of the endpoint-security category is registered |
+| `git` | `present` or `absent` |
+| `age` | the same, as found before this run installs it |
+
+`not determined` is not a synonym for `none detected`. A probe that is missing, exits
+non-zero or has no line for the question has told the run nothing, and reporting `none`
+there would be a claim it is in no position to make.
+
+Every probe is a bare command name — `profiles`, `fdesetup`, `systemextensionsctl` and
+`sw_vers` on macOS, `realm` and `lsblk` on Ubuntu — so it resolves through `PATH`, which
+is the thing a test can replace. Their values are re-stated and never echoed, so no
+probe's own output reaches what you read. On Ubuntu, zero-touch provisioning and
+endpoint agents read `not determined`: there is no registry there answering either
+question, and the alternative is a list of product names to keep up to date that answers
+"no" for everything not on it.
+
+**The finding is advisory; the declaration is yours. One direction is refused.**
+Declaring `unmanaged` where enrolment was detected stops the run before anything is
+installed or written, prints the finding, and names the argument that lets the
+declaration stand as it is:
+
+```bash
+./init.sh --machine unmanaged --acknowledge enrolment
+```
+
+Declaring `managed` is never refused, and prints a verdict rather than the seven facts.
+The asymmetry is the point: stating the stricter of the two declarations must cost
+nothing. **There is no flag that overrides the refusal**, and `--acknowledge` is not
+one — it names a finding, and on a machine where that finding was not detected it is
+refused rather than ignored, so it cannot be kept in a runbook as a standing yes.
+
+Exit codes: `0` the declaration is satisfied, `1` the command line or this clone is
+incomplete, `2` no terminal, `3` an unsupported system, `4` `age` could not be
+installed, `5` the vault was not opened, `6` the declaration was refused.
 
 | | |
 |---|---|

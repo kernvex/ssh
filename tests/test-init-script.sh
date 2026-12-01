@@ -69,6 +69,13 @@ absent(){ is "$1" "absent" "$([ -e "$2" ] && echo present || echo absent)"; }
 
 PROBE_LOG="$T/probe.log"; : > "$PROBE_LOG"
 
+# EVERY RUN OF init.sh NOW NAMES THE KIND OF MACHINE IT IS ON, and there is no default.
+# The cases below are machine-layer cases, so they declare `unmanaged`: the declaration
+# that goes on to install and restore. It is written at every call site rather than
+# defaulted inside `reset_spawn`, because a harness that supplied one would hide the
+# case asserting that a run which declares nothing refuses.
+UNMANAGED='--machine unmanaged'
+
 # ------------------------------------------------------------------------ stubs ---
 # Every external command init.sh and the decrypt script can reach is a stub that LOGS
 # its call. "Nothing was installed" is then an assertion about what the script decided
@@ -201,6 +208,113 @@ case "\${1:-}" in
 esac
 U
   chmod +x "$1/uname"
+}
+
+# ------------------------------------------------------------------ the probes ---
+# THE PROBES ARE NEVER RUN FOR REAL, by this suite or by a developer reading it. Each
+# one is a bare command name, so the replaced PATH fences it exactly as it fences brew
+# and age, and the cases below hand it a stub. What the real tools READ is this
+# machine's own enrolment, disk and extension state; there is nothing to be learnt from
+# running them here and the rule is that they are reached through a stub.
+#
+# The fixture output shapes, and where each one comes from. `fdesetup status` is quoted
+# from its own man page, which says the command "will indicate if FileVault is On or
+# Off". `man profiles` describes what `status -type enrollment` displays and quotes the
+# `(User Approved)` suffix, but it does not print the labels, so those two lines are the
+# shape this was written against rather than a quotation — which is why init.sh matches
+# a substring of each label and why the reworded-label case below exists.
+#
+#   profiles status -type enrollment    `Enrolled via DEP: Yes|No`, and
+#                                       `MDM enrollment: Yes|No`, one per line
+#   fdesetup status                     `FileVault is On.` / `FileVault is Off.`
+#   systemextensionsctl list            a count, then a category header naming
+#                                       com.apple.system_extension.endpoint_security
+#                                       when an extension of that category is
+#                                       registered, then a row per extension
+#   sw_vers -productVersion             the version alone
+#   realm list                          a stanza per joined realm, nothing when none
+#   lsblk --noheadings --output TYPE    one device type per line; `crypt` is a mapped
+#                                       encrypted volume
+#
+# THE FIXTURE VALUES ARE OBVIOUS FIXTURES — a 99.9 that no release carries, an
+# example.com realm, an extension under com.example — so that a report built by echoing
+# a probe's raw output back can be told apart from a report built by reading it. The
+# cases assert the sentinels never appear.
+FIXTURE_EXTENSION="com.example.fixture-probe"
+FIXTURE_REALM="fixture.example.com"
+
+mac_probes() { # <dir> <dep Yes|No> <mdm Yes|No> <filevault On|Off> <agents yes|no>
+  mk_stubs "$1" profiles fdesetup systemextensionsctl sw_vers
+  cat >> "$1/profiles" <<P
+[ "\${1:-}" = status ] || exit 1
+printf 'Enrolled via DEP: $2\n'
+printf 'MDM enrollment: $3\n'
+P
+  cat >> "$1/fdesetup" <<F
+[ "\${1:-}" = status ] || exit 1
+printf 'FileVault is $4.\n'
+F
+  if [ "$5" = yes ]; then
+    cat >> "$1/systemextensionsctl" <<X
+printf '1 extension(s)\n'
+printf -- '--- com.apple.system_extension.endpoint_security\n'
+printf '*\t*\tFIXTURETEAM\t$FIXTURE_EXTENSION (1.0/1.0)\tFixtureAgent\t[activated enabled]\n'
+X
+  else
+    cat >> "$1/systemextensionsctl" <<X
+printf '0 extension(s)\n'
+X
+  fi
+  cat >> "$1/sw_vers" <<V
+[ "\${1:-}" = -productVersion ] || exit 1
+printf '99.9\n'
+V
+  return 0
+}
+
+# The same two lines with their labels REWORDED, each still carrying the one substring
+# the parser looks for. A label held letter-perfect in init.sh and reworded by the tool
+# would read as `not determined`, which gates nothing, so the refusal would stop firing
+# with nothing saying so.
+mac_probes_reworded() { # <dir> <mdm Yes|No> <dep Yes|No>
+  mk_stubs "$1" profiles
+  cat >> "$1/profiles" <<P
+printf 'MDM Enrollment Status: $2\n'
+printf 'Device Enrolment via DEP (zero-touch): $3\n'
+P
+  return 0
+}
+
+# A probe that answers nothing and then fails, which is every reason one of these tools
+# exits non-zero: no such subcommand, nothing to report, a privilege the run has not got.
+probe_fails() { # <dir> <tool>
+  mk_stubs "$1" "$2"
+  cat >> "$1/$2" <<E
+printf 'this is not an answer to anything\n'
+exit 1
+E
+  return 0
+}
+
+linux_probes() { # <dir> <realm joined|none> <crypt yes|no>
+  mk_stubs "$1" realm lsblk
+  if [ "$2" = joined ]; then
+    cat >> "$1/realm" <<R
+printf '$FIXTURE_REALM\n'
+printf '  type: kerberos\n'
+printf '  realm-name: FIXTURE.EXAMPLE.COM\n'
+R
+  fi
+  if [ "$3" = yes ]; then
+    cat >> "$1/lsblk" <<L
+printf 'disk\npart\ncrypt\nlvm\n'
+L
+  else
+    cat >> "$1/lsblk" <<L
+printf 'disk\npart\n'
+L
+  fi
+  return 0
 }
 
 # --------------------------------------------------------------- os-release files ---
@@ -468,7 +582,7 @@ echo "init.sh"
 echo "== the fence and the harness, asserted rather than assumed =="
 # If any of these is reachable through the fenced PATH alone, every case below about a
 # tool being absent is meaningless — and would pass.
-for tool in age brew apt-get curl ansible-vault; do
+for tool in age brew apt-get curl ansible-vault profiles fdesetup systemextensionsctl sw_vers realm lsblk; do
   is "no $tool is reachable through the fence alone" "" \
      "$(PATH="$FENCE" /bin/bash -c "command -v $tool" 2>/dev/null)"
 done
@@ -527,7 +641,7 @@ echo "== a run with no terminal refuses, and leaves nothing behind =="
 # rather than from stdin, so a run inside a pipe or a CI job gets as far as the
 # passphrase prompt and BLOCKS there — having already installed a package manager and
 # written into ~/.ssh. Refusing first is what makes "no terminal" cost nothing.
-reset_spawn; SP_STUBS="$(fresh "$NO_AGE" notty)"; SP_STAGE="$(stage notty)"; SP_TTY=0
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" notty)"; SP_STAGE="$(stage notty)"; SP_TTY=0; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-notty"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" Darwin
 out="$(spawn)"
@@ -541,7 +655,7 @@ echo "== a run at a terminal whose output is redirected still proceeds =="
 # something a person at a keyboard does on purpose, and the prompt they have to answer
 # comes off the terminal and not off stdout. A gate that also demanded a terminal on
 # stdout would refuse that run for nothing.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage redir)"; SP_REDIR=1
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage redir)"; SP_REDIR=1; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-redir"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 spawn >/dev/null
@@ -601,7 +715,7 @@ has    "it is still read as 24.04 LTS"            "$out" "ANSWER=ubuntu-lts"
 absent "and the command in it did not run"        "$PWNED"
 
 echo "== an unsupported system refuses end to end, and leaves nothing behind =="
-reset_spawn; SP_STUBS="$(fresh "$NO_AGE" bsd)"; SP_STAGE="$(stage bsd)"
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" bsd)"; SP_STAGE="$(stage bsd)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-bsd"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" FreeBSD
 out="$(spawn)"
@@ -611,10 +725,270 @@ has "and Ubuntu"                      "$out" "Ubuntu"
 is  "nothing was installed"           "" "$(probe)"
 absent "and no key was written"       "$SP_HOME/.ssh/kernvex_id_ed25519"
 
+echo "== what the machine already is, reported on the way through =="
+# Seven facts on the declaration that proceeds. The report is the machine AS FOUND:
+# `age` reads absent here and is installed immediately afterwards, because what is
+# reported is the state the run started from and not the state it left.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" recon-mac)"; SP_STAGE="$(stage recon-mac)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-recon-mac"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" No No On no
+mk_stubs   "$SP_STUBS" git
+out="$(spawn)"
+is    "the run proceeds"                  "0" "$(rc)"
+has   "the OS, at the version the machine states" "$out" "macOS 99.9"
+has   "enrolment"                         "$out" "enrolment: none detected"
+has   "zero-touch provisioning"           "$out" "zero-touch: none detected"
+has   "disk encryption"                   "$out" "disk encryption: on"
+has   "endpoint agents"                   "$out" "endpoint agents: none detected"
+has   "git"                               "$out" "git: present"
+has   "age, as it was found rather than as it was left" "$out" "age: absent"
+# A report assembled by echoing a probe's output back would carry this. The values are
+# read and re-stated, so the fixture's own strings reach nothing a person sees.
+hasnt "and no probe's raw output is echoed back" "$out" "$FIXTURE_EXTENSION"
+
+# The same seven on Ubuntu LTS, where two of them have no probe to read.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" recon-ubuntu)"; SP_STAGE="$(stage recon-ubuntu)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-recon-ubuntu"; mkdir -p "$SP_HOME"
+uname_stub   "$SP_STUBS" Linux
+linux_probes "$SP_STUBS" none no
+out="$(spawn)"
+is    "the run proceeds"                  "0" "$(rc)"
+has   "the OS is what the distribution calls itself" "$out" "Ubuntu 24.04 LTS"
+has   "enrolment"                         "$out" "enrolment: none detected"
+has   "disk encryption, read off the device types" "$out" "disk encryption: off"
+# NOT "none detected". A fact with no probe behind it on this platform is unanswered,
+# and saying `none` would be a claim the run is in no position to make.
+has   "zero-touch provisioning is unanswered here" "$out" "zero-touch: not determined"
+has   "and so are endpoint agents"        "$out" "endpoint agents: not determined"
+hasnt "and no probe's raw output is echoed back" "$out" "$FIXTURE_REALM"
+
+echo "== a probe that fails has told the run nothing, and does not end it =="
+# Every probe's status is captured here and none is propagated. Under `set -e` a tool
+# exiting non-zero for a reason of its own would end a procedure that has not started,
+# and the fact it could not answer is `not determined` rather than the end of the run.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" probe-fails)"; SP_STAGE="$(stage probe-fails)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-probe-fails"; mkdir -p "$SP_HOME"
+uname_stub  "$SP_STUBS" Darwin
+mac_probes  "$SP_STUBS" No No On no
+probe_fails "$SP_STUBS" profiles
+out="$(spawn)"
+is  "the probe's status does not end the run" "0" "$(rc)"
+has "and the fact it could not answer says so" "$out" "enrolment: not determined"
+# The facts whose probes did answer are still answered, so this is a failed probe and
+# not a recon that gave up.
+has "while the others are still read"          "$out" "disk encryption: on"
+is  "and the key is restored"                  "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== the enrolment lines are found by a substring of their labels =="
+# Not by the whole label. `MDM` and `DEP` each appear in one of those two lines and in
+# neither of the others, and that is as much of a label as has to stay right for the
+# refusal to keep firing.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" reworded)"; SP_STAGE="$(stage reworded)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-reworded"; mkdir -p "$SP_HOME"
+uname_stub          "$SP_STUBS" Darwin
+mac_probes          "$SP_STUBS" No No On no
+mac_probes_reworded "$SP_STUBS" Yes No
+out="$(spawn)"
+is     "a reworded label is still read"   "6" "$(rc)"
+has    "and each line still answers its own question" "$out" \
+       "the finding: enrolment: detected; zero-touch: none detected"
+absent "and no key was written"           "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== declaring unmanaged where enrolment was detected is refused =="
+# The tightened side of the asymmetry: this is the one direction that is stopped. It is
+# stopped BEFORE the install and the key, so a refusal costs the machine nothing, and it
+# says which argument clears it rather than leaving the reader to find one.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" enrolled)"; SP_STAGE="$(stage enrolled)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-enrolled"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" Yes Yes On yes
+out="$(spawn)"
+is     "it refuses with a code of its own"   "6" "$(rc)"
+# `enrolment: detected` ALONE PINS NOTHING: the report prints that line too, so it is
+# carried by the run this case exists to tell apart from a refusal. The finding is
+# asserted through the phrase only the refusal prints it behind.
+has    "printing the finding"                "$out" "the finding: enrolment: detected"
+has    "and the argument that clears it"     "$out" "--acknowledge enrolment"
+# The finding, and not the whole seven-line report: what was found about enrolment is
+# what the reader has to answer, and the rest of the inventory is not needed to answer
+# it. The anchor is a label no other line carries.
+hasnt  "and not the rest of the inventory"   "$out" "disk encryption"
+hasnt  "no package manager was asked"        "$(probe)" "CALL brew"
+hasnt  "nor apt-get"                         "$(probe)" "CALL apt-get"
+hasnt  "and no decryptor ran"                "$(probe)" "CALL ansible-vault"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# Zero-touch provisioning on its own, with the enrolment line saying No. It is an
+# enrolment that happened without anybody's hands on the machine, so it is read as one.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ztp)"; SP_STAGE="$(stage ztp)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-ztp"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" Yes No On no
+out="$(spawn)"
+is     "zero-touch provisioning alone refuses too" "6" "$(rc)"
+has    "naming what was detected, and what was not" "$out" \
+       "the finding: enrolment: none detected; zero-touch: detected"
+absent "and no key was written"                    "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# And on Ubuntu, where the enrolment probe is a different one.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" realm)"; SP_STAGE="$(stage realm)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-realm"; mkdir -p "$SP_HOME"
+uname_stub   "$SP_STUBS" Linux
+linux_probes "$SP_STUBS" joined no
+out="$(spawn)"
+is     "a joined realm refuses"     "6" "$(rc)"
+has    "naming what was detected"   "$out" "the finding: enrolment: detected"
+absent "and no key was written"     "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== naming the finding clears the refusal =="
+# The same machine as the refusal above, with the finding named on the command line. The
+# declaration is the owner's to make, so once the finding has been read and answered the
+# run proceeds and installs and restores as it would on any machine.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ack)"; SP_STAGE="$(stage ack)"
+SP_ARGS="$UNMANAGED --acknowledge enrolment"
+SP_HOME="$T/home-ack"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" Yes Yes On yes
+out="$(spawn)"
+is    "the run proceeds"                     "0" "$(rc)"
+is    "and the key is restored"              "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+# The finding is still reported; what the acknowledgement changes is whether the run
+# stops, and nothing else.
+has   "with the finding still reported"      "$out" "recon: enrolment: detected"
+hasnt "and the refusal not printed"          "$out" "the finding: enrolment: detected"
+
+echo "== an acknowledgement that names nothing found is refused =="
+# WHAT KEEPS THIS FROM BEING AN OVERRIDE UNDER ANOTHER NAME. A flag that passed
+# everywhere could be written into a runbook once and would then be there on the machine
+# where the finding is real, having been read by nobody. An acknowledgement only parses
+# on a machine that has the finding it names.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ack-nothing)"; SP_STAGE="$(stage ack-nothing)"
+SP_ARGS="$UNMANAGED --acknowledge enrolment"
+SP_HOME="$T/home-ack-nothing"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" No No On no
+out="$(spawn)"
+is     "it refuses"                          "1" "$(rc)"
+has    "saying there is nothing to acknowledge" "$out" "no \`enrolment\` finding"
+hasnt  "nothing was installed"               "$(probe)" "CALL brew"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== there is no flag that overrides the refusal =="
+# The four shapes somebody reaches for at the worst possible moment. None of them is an
+# argument this script takes, and an unknown argument is a usage error rather than
+# something ignored on the way past.
+OVERRIDE_STAGE="$(stage override)"
+for flag in --force --yes -f --skip-recon; do
+  reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$OVERRIDE_STAGE"; SP_ARGS="$UNMANAGED $flag"
+  SP_HOME="$T/home-override"; mkdir -p "$SP_HOME"
+  uname_stub "$BIN" Darwin
+  out="$(spawn)"
+  is     "\`$flag\` is refused as an unknown argument" "1" "$(rc)"
+  absent "and wrote no key"                            "$SP_HOME/.ssh/kernvex_id_ed25519"
+done
+# And an acknowledgement of something that is not a finding at all, which is the same
+# refusal one layer in: the word after --acknowledge is checked against the findings
+# this script knows, not accepted as a label for whatever the reader meant.
+#
+# IT RUNS ON AN ENROLLED MACHINE on purpose. On a clean one the gate would refuse this
+# command line anyway — for having nothing to acknowledge — and a parser that accepted
+# any word at all would pass the case for the other reason. Here there IS a finding, so
+# a parser that took `everything` would proceed and restore the key.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ack-everything)"; SP_STAGE="$(stage ack-everything)"
+SP_ARGS="$UNMANAGED --acknowledge everything"
+SP_HOME="$T/home-ack-everything"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" Yes Yes On yes
+out="$(spawn)"
+is     "an acknowledgement of \`everything\` is refused" "1" "$(rc)"
+has    "as a word that names no finding"                 "$out" "no finding called"
+absent "and wrote no key"                                "$SP_HOME/.ssh/kernvex_id_ed25519"
+# A declaration that is neither value is refused rather than read as the nearer one.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$OVERRIDE_STAGE"; SP_ARGS="--machine unmanged"
+SP_HOME="$T/home-typo"; mkdir -p "$SP_HOME"
+uname_stub "$BIN" Darwin
+out="$(spawn)"
+is     "a misspelt declaration is refused" "1" "$(rc)"
+absent "and wrote no key"                  "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== declaring managed is never refused, and its output is a verdict =="
+# THE LOOSENED SIDE OF THE ASYMMETRY, and the same machine the case above refused —
+# every probe answering exactly as it did there — declared the other way round. Stating
+# the stricter of the two declarations has to cost nothing, so this run is not refused,
+# asks nothing, and installs nothing and restores no key. The tightened side of that
+# last claim is every case above, where the same script under `unmanaged` does install
+# and does restore.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" managed)"; SP_STAGE="$(stage managed)"
+SP_ARGS="--machine managed"
+SP_HOME="$T/home-managed"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" Yes Yes On yes
+out="$(spawn)"
+is     "it succeeds"                          "0" "$(rc)"
+has    "with a verdict"                       "$out" "declared managed"
+# A VERDICT AND NOT AN INVENTORY. Each needle below is a label the report prints on the
+# other declaration, and the run that found all of it prints none of it.
+hasnt  "and no enrolment line"                "$out" "enrolment"
+hasnt  "nor zero-touch"                        "$out" "zero-touch"
+hasnt  "nor disk encryption"                   "$out" "disk encryption"
+hasnt  "nor endpoint agents"                   "$out" "endpoint agents"
+hasnt  "nor which system this is"              "$out" "macos"
+# The claim that holds for a fact ADDED to the recon later: not one line of the report
+# is printed here, whatever the report comes to hold.
+hasnt  "and no line of the report at all"      "$out" "recon:"
+hasnt  "and nothing a probe printed itself"    "$out" "$FIXTURE_EXTENSION"
+hasnt  "no package manager was asked"          "$(probe)" "CALL brew"
+hasnt  "no decryptor ran"                      "$(probe)" "CALL ansible-vault"
+absent "and no key was written"                "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# Over-declaring: managed, on a machine where the probes found nothing at all. It is the
+# same silence, and in particular there is no second question to answer.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" managed-clean)"; SP_STAGE="$(stage managed-clean)"
+SP_ARGS="--machine managed"
+SP_HOME="$T/home-managed-clean"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" No No Off no
+out="$(spawn)"
+is     "it succeeds with no extra question"   "0" "$(rc)"
+has    "and the same verdict"                 "$out" "declared managed"
+hasnt  "with nothing of what it found"        "$out" "enrolment"
+absent "and no key was written"               "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== an acknowledgement cannot turn the declaration that is never refused into one that is =="
+# `managed` is never refused, and that has to hold for every command line, not only for
+# the ones that got as far as the refusal. An acknowledgement naming a finding this
+# machine has not got is refused on the declaration that can be refused — and on this
+# one it is inert, because there is no refusal here for it to clear. A run that answered
+# it with a usage error would be a refused managed declaration printing two facts.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" managed-ack)"; SP_STAGE="$(stage managed-ack)"
+SP_ARGS="--machine managed --acknowledge enrolment"
+SP_HOME="$T/home-managed-ack"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+mac_probes "$SP_STUBS" No No Off no
+out="$(spawn)"
+is     "it succeeds"                        "0" "$(rc)"
+has    "with the verdict"                   "$out" "declared managed"
+hasnt  "and not one fact it read"           "$out" "enrolment"
+absent "and no key was written"             "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== a probe that is not on the machine answers \`not determined\`, and gates nothing =="
+# The loosened side of the refusal's trigger: it reads what was DETECTED, so a probe
+# that could not answer is not a finding and does not stand in for one. A run that
+# refused here would refuse on every machine whose probe is missing or broken, which is
+# the shape that gets an override added to it.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" recon-noprobe)"; SP_STAGE="$(stage recon-noprobe)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-recon-noprobe"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is  "it proceeds"                         "0" "$(rc)"
+has "with enrolment unanswered"           "$out" "enrolment: not determined"
+is  "and the key is restored"             "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
 echo "== a present \`age\` is left alone =="
 # The loosened side of the install rule. An install that ran on every run would replace
 # the decryptor underneath a vault on a run whose purpose was to open it.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage have-age)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage have-age)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-have-age"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 out="$(spawn)"
@@ -625,7 +999,7 @@ hasnt "nor apt-get"                   "$(probe)" "CALL apt-get"
 
 echo "== a missing \`age\` is installed, on each supported system =="
 # The tightened side of the same rule.
-reset_spawn; SP_STUBS="$(fresh "$NO_AGE" mac-no-age)"; SP_STAGE="$(stage mac-no-age)"
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" mac-no-age)"; SP_STAGE="$(stage mac-no-age)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-mac-no-age"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" Darwin
 out="$(spawn)"
@@ -633,7 +1007,7 @@ is  "on macOS the run succeeds"  "0" "$(rc)"
 has "through Homebrew"           "$(probe)" "CALL brew install age"
 is  "and the key is restored"    "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
-reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ubuntu-no-age)"; SP_STAGE="$(stage ubuntu-no-age)"; SP_OSR="$OSR_NOBLE"
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" ubuntu-no-age)"; SP_STAGE="$(stage ubuntu-no-age)"; SP_OSR="$OSR_NOBLE"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-ubuntu-no-age"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" Linux
 out="$(spawn)"
@@ -646,7 +1020,7 @@ echo "== a Mac with no package manager either =="
 # The branch that cannot be fenced off with PATH, which is why the prefix is a seam: a
 # test that probed /opt/homebrew would find the real Homebrew on this machine and run a
 # real install.
-reset_spawn; SP_STUBS="$(fresh "$NO_BREW" no-brew)"; SP_STAGE="$(stage no-brew)"; SP_PREFIX="$T/empty-prefix"
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" no-brew)"; SP_STAGE="$(stage no-brew)"; SP_PREFIX="$T/empty-prefix"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-no-brew"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" Darwin
 out="$(spawn)"
@@ -667,7 +1041,7 @@ d="$(cd -P "$(dirname "$0")" && pwd)"
 exit 0
 B
 chmod +x "$PREFIX_OK/bin/brew"
-reset_spawn; SP_STUBS="$(fresh "$NO_BREW" prefix-brew)"; SP_STAGE="$(stage prefix-brew)"; SP_PREFIX="$PREFIX_OK"
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" prefix-brew)"; SP_STAGE="$(stage prefix-brew)"; SP_PREFIX="$PREFIX_OK"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-prefix-brew"; mkdir -p "$SP_HOME"
 uname_stub "$SP_STUBS" Darwin
 out="$(spawn)"
@@ -679,7 +1053,7 @@ echo "== the vault is the one beside the script, not the one in the working dire
 # `./id_ed25519.vault` is what the older scripts here default to. A file of that name
 # in whatever directory somebody happened to be in is then handed to a decryptor, and
 # the directory a person reading a runbook is in is not a fact anybody checked.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage beside)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage beside)"; SP_ARGS="$UNMANAGED"
 SP_CWD="$T/cwd-with-decoy"; mkdir -p "$SP_CWD"
 mint_vault ansible "$SP_CWD/id_ed25519.vault" "$DECOY"
 SP_HOME="$T/home-beside"; mkdir -p "$SP_HOME"
@@ -692,7 +1066,7 @@ has   "the decryptor was handed that vault" "$(probe)" "$SP_STAGE/id_ed25519.vau
 hasnt "and never the one in the working directory" "$(probe)" "$SP_CWD/id_ed25519.vault"
 
 echo "== a working directory with no vault in it at all is not a different procedure =="
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage empty-cwd)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage empty-cwd)"; SP_ARGS="$UNMANAGED"
 SP_CWD="$T/cwd-empty"; mkdir -p "$SP_CWD"
 SP_HOME="$T/home-empty-cwd"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
@@ -706,7 +1080,7 @@ echo "== a second clone elsewhere opens its own vault =="
 # against anything else — the home directory, a fixed location, the first clone — fails
 # it. Which is what "beside the script" has to mean to be worth asserting.
 RELOCATED='not-a-key: the plaintext of a SECOND clone, somewhere else entirely'
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage relocated ansible "$RELOCATED")"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage relocated ansible "$RELOCATED")"; SP_ARGS="$UNMANAGED"
 SP_CWD="$SP_STAGE"
 SP_HOME="$T/home-relocated"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
@@ -715,7 +1089,7 @@ is "the key is that clone's own vault" "$RELOCATED" \
    "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
 echo "== a clone with no vault in it says so, and writes nothing =="
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage no-vault none)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage no-vault none)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-no-vault"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 out="$(spawn)"
@@ -725,7 +1099,7 @@ is     "and no decryptor ran"            "" "$(grep -c '^CALL ansible-vault' "$P
 absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
 
 echo "== either vault format opens through the one entry point =="
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-ansible ansible)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-ansible ansible)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-fmt-ansible"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 spawn >/dev/null
@@ -733,7 +1107,7 @@ has   "an ansible-vault vault goes to ansible-vault" "$(probe)" \
       "CALL ansible-vault decrypt $SP_STAGE/id_ed25519.vault --output $SP_HOME/.ssh/kernvex_id_ed25519"
 hasnt "and not to age"                               "$(probe)" "CALL age --decrypt"
 
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-age age)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-age age)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-fmt-age"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 spawn >/dev/null
@@ -745,7 +1119,7 @@ echo "== a key that is already there is left alone =="
 # A second run finishing with the key it already had is the right outcome. Replacing a
 # working key with whatever this clone's vault holds is not, and the overwrite prompt
 # that used to decide it cannot be answered through a closed stdin.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage already)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage already)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-already"; mkdir -p "$SP_HOME/.ssh"
 printf '%s\n' "ALREADY-THERE: a key this run must not touch" > "$SP_HOME/.ssh/kernvex_id_ed25519"
 uname_stub "$BIN" Darwin
@@ -770,7 +1144,7 @@ echo "== a vault in no format at all fails with this script's own exit code =="
 # "there was no terminal, nothing was attempted". Passing a status through is one
 # character of code and leaves a caller holding a number without knowing whose scheme it
 # belongs to — and the recon gate that comes next reads these codes.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage garbage-vault garbage)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage garbage-vault garbage)"; SP_ARGS="$UNMANAGED"
 SP_HOME="$T/home-garbage"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 out="$(spawn)"
@@ -787,7 +1161,7 @@ echo "== the delegate is run with no terminal on its standard input =="
 # It matters because the two yes/no prompts in that script must take their defaults while
 # the passphrase prompt, which comes off the terminal and not off stdin, must not be
 # affected at all.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage stdin-probe)"
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage stdin-probe)"; SP_ARGS="$UNMANAGED"
 probe_decryptor "$SP_STAGE"
 SP_HOME="$T/home-stdin-probe"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
@@ -795,6 +1169,19 @@ spawn >/dev/null
 has "the delegate is reached"                     "$(probe)" "CALL decrypt --vault-file"
 has "with nothing on its standard input"          "$(probe)" "DECRYPT-STDIN-IS-NOT-A-TERMINAL"
 is  "and the run itself still had a terminal"     "0" "$(rc)"
+
+echo "== the kind of machine is declared, never inferred =="
+# No default and no heuristic. A run that says nothing about the machine it is on stops
+# before the terminal gate, because an unparseable command line is answered by the
+# usage text rather than by a machine.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" nodecl)"; SP_STAGE="$(stage nodecl)"
+SP_HOME="$T/home-nodecl"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is     "a run that declares nothing refuses"   "1" "$(rc)"
+has    "naming the declaration it needs"       "$out" "--machine"
+is     "and nothing at all was called"         "" "$(probe)"
+absent "and no key was written"                "$SP_HOME/.ssh/kernvex_id_ed25519"
 
 echo "== sourcing this file runs nothing =="
 # Asserted under a TERMINAL, because without one the terminal gate would refuse first

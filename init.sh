@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# init.sh — step zero on a machine you own.
+# init.sh — step zero on a machine.
 #
-#   ./init.sh
+#   ./init.sh --machine unmanaged
+#   ./init.sh --machine managed
 #
 # One clone of this repo and one run of this script takes a machine that has nothing on
 # it to a machine holding the personal bootstrap key, decrypted, at
-# ~/.ssh/kernvex_id_ed25519. It does three things and then stops: it works out which of
-# the two supported systems it is on, it puts `age` on the machine if `age` is not
-# already there, and it restores the key. What comes after that is somebody else's
-# script.
+# ~/.ssh/kernvex_id_ed25519. On the declaration that proceeds it does four things and
+# then stops: it works out which of the two supported systems it is on, it reads what
+# the machine already is, it puts `age` on the machine if `age` is not already there,
+# and it restores the key. What comes after that is somebody else's script.
 #
-# SCOPE. It installs a decryptor and opens one vault. Everything else a machine needs
-# belongs to some other script, and nothing here depends on which: every statement in
-# this file is a statement about a machine and about a key.
+# SCOPE. It reads a machine, installs a decryptor and opens one vault. Everything else a
+# machine needs belongs to some other script, and nothing here depends on which: every
+# statement in this file is a statement about a machine and about a key.
+#
+# WHICH KIND OF MACHINE THIS IS, IS DECLARED. See parse_args and recon_gate. In one
+# line: the recon's findings are advisory and the declaration is the owner's, so the
+# probe never overrules it — but declaring `unmanaged` where enrolment was detected is
+# refused until the finding is named, and declaring `managed` is never refused at all.
 #
 # WHY IT REFUSES WITHOUT A TERMINAL. See require_tty. In one line: the step that cannot
 # be automated is a human typing a passphrase, and a run that cannot reach one blocks
@@ -30,17 +36,29 @@
 #
 # Exit codes, which the caller branches on:
 #
-#   0   the key is at the output path
-#   1   something this script needs is not where it has to be
+#   0   the declaration is satisfied: the key is at the output path, or the machine was
+#       declared managed, which installs nothing and restores no key
+#   1   something this script needs is not where it has to be, or the command line does
+#       not say what it has to say
 #   2   there is no terminal, so nothing was attempted
 #   3   this system is not one of the two supported
 #   4   `age` is not on the machine and could not be put there
 #   5   the vault was not opened
+#   6   the declaration was refused: `unmanaged`, with enrolment detected here
 #
 # 2, 3 and 4 are deliberately distinct. A missing terminal is fixed by running it
 # differently, an unsupported system is not fixed at all, and a failed install is
 # retried — and a caller that cannot tell them apart tells the person to do the wrong
 # one.
+#
+# 6 IS A NEW NUMBER RATHER THAN ONE OF THE ABOVE. It is cleared by re-running with one
+# more argument, which is not what any of 1 through 5 is cleared by, and a caller that
+# read it as 1 would tell the person to go and find a missing file. 1 covers the command
+# line as well as a file this script needs and cannot find, because both are answered by
+# changing what was typed or what is on disk. One case of 1 is reached after the probes
+# have run — an acknowledgement naming a finding this machine has not got — and it is a 1
+# rather than a 6 because what is wrong there is still the command line. 6 is the refusal
+# the machine itself is the reason for.
 #
 # 5 IS THIS SCRIPT'S OWN CODE AND NEVER THE DELEGATE'S. decrypt_ssh_vault.sh has its own
 # scheme, documented in vault-open.sh, and three of its codes are numbers this list has
@@ -63,16 +81,23 @@ warn() { printf '%s\n' "init: $*" >&2; }
 
 usage() {
   cat <<'HELP'
-Usage: ./init.sh
+Usage: ./init.sh --machine managed|unmanaged [--acknowledge <finding>]
 
 Takes a machine from nothing to the personal bootstrap key, decrypted at
 ~/.ssh/kernvex_id_ed25519. Supported: macOS, and Ubuntu LTS.
 
-  -h, --help   Show help
+  --machine managed        this machine is centrally managed. Nothing is installed
+                           here and no key is restored.
+  --machine unmanaged      it is not. Install `age` if it is missing, restore the key.
+  --acknowledge <finding>  proceed past a finding the recon named. The only finding
+                           there is to name is `enrolment`, and one that was not found
+                           is refused rather than ignored.
+  -h, --help               Show help
 
-It takes no other options. In particular there is no way to name the vault: it is
-always the one beside this script, so that running this from another directory is the
-same procedure rather than a different one.
+The declaration is required and has no default: which kind of machine this is, is
+stated and never guessed. There is no way to name the vault: it is always the one
+beside this script, so that running this from another directory is the same procedure
+rather than a different one.
 
 Env:
   ESETUP_SSH_IDENTITY         Where the decrypted key goes
@@ -186,6 +211,226 @@ detect_platform() {
   warn "this is \`$pretty\`, an Ubuntu that does not call itself LTS. Only the long-term"
   warn "support releases are supported. Supported: $SUPPORTED_SYSTEMS."
   return 3
+}
+
+# ------------------------------------------------------------------- the recon ---
+# WHAT THIS MACHINE ALREADY IS, read before anything is installed or written. Seven
+# facts, each the answer of one probe: the OS, whether the machine is enrolled, whether
+# it was enrolled without anyone's hands on it, whether its disk is encrypted, whether
+# an endpoint agent is registered, and whether `git` and `age` are here.
+#
+# A FACT IS `detected`, `none detected` OR `not determined`, and the third is not a
+# synonym for the second. A probe that is not on the machine, one that fails, and one
+# whose output has no line for the question all leave the fact unanswered, and saying
+# `none` there would be a claim this run is in no position to make. What reads that
+# distinction is recon_gate.
+#
+# EVERY PROBE'S STATUS IS CAPTURED AND NONE IS PROPAGATED. These tools exit non-zero
+# for reasons of their own — no such subcommand, nothing to report, a privilege the run
+# does not have — and under `set -e` one of those would end a procedure that has not
+# started. The same rule as the decryptor's: a delegate's status is read here and never
+# returned from here.
+#
+# EACH PROBE IS CALLED BY BARE NAME. Not one of them is reached by absolute path, and
+# that is deliberate rather than incidental: a bare name resolves through PATH, which is
+# what a test can replace, and an absolute path is the one thing it cannot fence off.
+# The two absolute paths this file does read keep their own seams (see usage).
+#
+# THE VALUES ARE RE-STATED, NEVER ECHOED. No probe's raw output reaches anything a
+# person sees, so what is printed is this script's own vocabulary and cannot grow a line
+# because a tool on some machine was more talkative than the one it was written against.
+RECON_OS=""
+RECON_ENROLMENT=""
+RECON_ZEROTOUCH=""
+RECON_DISK=""
+RECON_AGENTS=""
+RECON_GIT=""
+RECON_AGE=""
+
+# `present` or `absent`, for a tool the procedure after this one needs.
+recon_tool() { command -v "$1" >/dev/null 2>&1 && printf 'present' || printf 'absent'; }
+
+# A `… : Yes|No` line, as a finding. A missing line is `not determined` rather than a
+# `No`, which is the whole of the distinction above in one function.
+#
+# THE LINE IS FOUND BY A SUBSTRING OF ITS LABEL, NOT BY THE WHOLE OF IT. The trigger of
+# the one refusal rests on this match, and a label held letter-perfect here that the tool
+# later rewords reads as `not determined` — which gates nothing, so the refusal would
+# stop firing and nothing would say so. `MDM` and `DEP` each appear in one of the two
+# lines of that output and in neither of the others, which is as much of a label as has
+# to be right.
+recon_yes_no() { # <text> <label substring>
+  local v
+  v="$(printf '%s\n' "$1" | grep -i -- "$2" | sed -n '1s/^[^:]*:[[:space:]]*//p')" || v=""
+  case "$v" in
+    Yes*|yes*|YES*) printf 'detected' ;;
+    No*|no*|NO*)    printf 'none detected' ;;
+    *)              printf 'not determined' ;;
+  esac
+}
+
+recon_macos() {
+  local v st fv sx
+
+  if command -v sw_vers >/dev/null 2>&1; then
+    v="$(sw_vers -productVersion 2>/dev/null || true)"
+    if [ -n "$v" ]; then RECON_OS="macOS $v"; else RECON_OS="macOS"; fi
+  else
+    RECON_OS="macOS"
+  fi
+
+  # One call answers both enrolment questions: `profiles status -type enrollment`
+  # reports the enrolment itself and whether it arrived through the zero-touch path.
+  if command -v profiles >/dev/null 2>&1; then
+    st="$(profiles status -type enrollment 2>/dev/null || true)"
+    RECON_ENROLMENT="$(recon_yes_no "$st" 'MDM')"
+    RECON_ZEROTOUCH="$(recon_yes_no "$st" 'DEP')"
+  fi
+
+  if command -v fdesetup >/dev/null 2>&1; then
+    fv="$(fdesetup status 2>/dev/null || true)"
+    case "$fv" in
+      *"FileVault is On"*)  RECON_DISK="on" ;;
+      *"FileVault is Off"*) RECON_DISK="off" ;;
+    esac
+  fi
+
+  # THE CATEGORY, NOT A LIST OF PRODUCTS. An endpoint agent on this OS registers a
+  # system extension of the endpoint-security category, so the question "is one of
+  # these here" is answered by the category's own name appearing in the registry. A
+  # list of names to match would be a list to keep up to date, and would answer `no`
+  # for everything not on it.
+  if command -v systemextensionsctl >/dev/null 2>&1; then
+    sx="$(systemextensionsctl list 2>/dev/null || true)"
+    case "$sx" in
+      *endpoint_security*) RECON_AGENTS="detected" ;;
+      *)                   RECON_AGENTS="none detected" ;;
+    esac
+  fi
+}
+
+recon_ubuntu() {
+  local rel pretty rl types
+  rel="${MACHINE_INIT_OS_RELEASE:-/etc/os-release}"
+
+  RECON_OS="Linux"
+  if [ -r "$rel" ]; then
+    pretty="$(os_release_field "$rel" PRETTY_NAME 2>/dev/null || true)"
+    [ -n "$pretty" ] && RECON_OS="$pretty"
+  fi
+
+  if command -v realm >/dev/null 2>&1; then
+    rl="$(realm list 2>/dev/null || true)"
+    if [ -n "$rl" ]; then RECON_ENROLMENT="detected"; else RECON_ENROLMENT="none detected"; fi
+  fi
+
+  if command -v lsblk >/dev/null 2>&1; then
+    types="$(lsblk --noheadings --output TYPE 2>/dev/null || true)"
+    case "$types" in
+      *crypt*) RECON_DISK="on" ;;
+      *)       RECON_DISK="off" ;;
+    esac
+  fi
+
+  # Zero-touch provisioning and endpoint agents stay `not determined` here. This system
+  # has no registry equivalent to the two the macOS branch reads, and the alternative —
+  # matching the names of particular products — is the list this file refuses to keep.
+  # An unanswered fact says so; it does not report `none`.
+}
+
+recon_probe() { # <platform>
+  RECON_OS="not determined"
+  RECON_ENROLMENT="not determined"
+  RECON_ZEROTOUCH="not determined"
+  RECON_DISK="not determined"
+  RECON_AGENTS="not determined"
+  RECON_GIT="$(recon_tool git)"
+  RECON_AGE="$(recon_tool age)"
+
+  case "$1" in
+    macos)      recon_macos ;;
+    ubuntu-lts) recon_ubuntu ;;
+  esac
+}
+
+# THE PROBE NEVER OVERRULES THE DECLARATION, AND THE REFUSAL IS ASYMMETRIC.
+#
+# `managed` is never refused, whatever the probes said, and nothing it found is printed
+# on that run. `unmanaged` is refused when enrolment was DETECTED, and that run prints
+# what was found and the argument that lets the declaration stand.
+#
+# The asymmetry is the behaviour, not an accident of where the branch was written. The
+# two declarations are not two values of one knob: one of them says the machine is more
+# tightly held than it is, and the other says it is less. Refusing both would make
+# stating the stricter of the two cost something, and the stricter one has to stay free.
+#
+# IT READS `detected` AND NOTHING ELSE. `not determined` is not a finding: a probe that
+# is missing, broken or silent has told this run nothing, and a refusal on nothing is a
+# refusal on every machine whose probe is absent — which is how a procedure acquires the
+# override flag this one does not have.
+#
+# ZERO-TOUCH PROVISIONING COUNTS AS ENROLMENT. It is an enrolment, reported on its own
+# line by the same command, and reading one of the two lines would mean the answer to
+# "is this machine enrolled" depended on which of them the output carried.
+#
+# AN ACKNOWLEDGEMENT IS NOT AN OVERRIDE, and the difference is enforced here rather than
+# left to the name: it has to name a finding that was actually detected. One that names
+# nothing on this machine is refused, so the argument cannot be carried in a runbook as
+# a standing `yes` — on the next machine, the one where the finding is real, it would
+# have passed without anybody reading the finding at all.
+recon_gate() {
+  local enrolled="no"
+  [ "$RECON_ENROLMENT" = "detected" ] && enrolled="yes"
+  [ "$RECON_ZEROTOUCH" = "detected" ] && enrolled="yes"
+
+  # NEVER REFUSED COMES FIRST, and the order is the rule rather than a tidying. The
+  # acknowledgement check below is a refusal, so reading it before this line would make
+  # `--machine managed --acknowledge enrolment` on a machine with no enrolment a refused
+  # managed declaration that printed two of the facts — both of the things this gate is
+  # for, broken by one command line nobody would think to try. On this declaration there
+  # is no refusal for an acknowledgement to clear, so it is inert here.
+  [ "$DECLARATION" = "unmanaged" ] || return 0
+
+  if [ -n "$ACKNOWLEDGED" ] && [ "$enrolled" != "yes" ]; then
+    warn "there is no \`$ACKNOWLEDGED\` finding on this machine to acknowledge."
+    warn "The recon found enrolment: $RECON_ENROLMENT; zero-touch: $RECON_ZEROTOUCH."
+    warn "An acknowledgement names something that was found, so there is nothing for"
+    warn "this one to clear. Run it again without it."
+    return 1
+  fi
+
+  [ "$enrolled" = "yes" ] || return 0
+  [ -z "$ACKNOWLEDGED" ] || return 0
+
+  warn "declared unmanaged, and this machine is enrolled."
+  warn "the finding: enrolment: $RECON_ENROLMENT; zero-touch: $RECON_ZEROTOUCH"
+  warn "Nothing has been installed and nothing written."
+  warn "If the declaration stands as it is, say so by naming the finding:"
+  warn "  ./init.sh --machine unmanaged --acknowledge enrolment"
+  return 6
+}
+
+# WHAT A MANAGED DECLARATION PRINTS: the decision, and not one of the seven facts.
+#
+# A run told the machine is centrally managed prints the verdict it reached and nothing
+# it read to reach it. The facts are not assembled into a report here and then trimmed —
+# this function has nothing to trim, which is what makes the rule hold for a fact added
+# to the recon later.
+recon_verdict() {
+  log "declared managed: the declaration stands."
+  log "Nothing was installed here and no key was restored."
+}
+
+# The facts, as found. `age` reads `absent` on a machine this run is about to install it
+# on, because what is reported is the state the run started from.
+recon_report() {
+  log "recon: OS: $RECON_OS"
+  log "recon: enrolment: $RECON_ENROLMENT"
+  log "recon: zero-touch: $RECON_ZEROTOUCH"
+  log "recon: disk encryption: $RECON_DISK"
+  log "recon: endpoint agents: $RECON_AGENTS"
+  log "recon: git: $RECON_GIT"
+  log "recon: age: $RECON_AGE"
 }
 
 # Homebrew, installed if it is missing.
@@ -336,12 +581,43 @@ restore_key() {
   log "the key is at $out"
 }
 
+# WHAT THE OWNER DECLARED, and what they acknowledged. Empty until parse_args has run.
+DECLARATION=""
+ACKNOWLEDGED=""
+
 # Arguments are parsed before the terminal is checked, so that --help can be read by
 # the person piping this into a pager to find out why their pipe refused.
+#
+# THERE IS NO DEFAULT DECLARATION. A missing --machine is a usage error and not an
+# assumption, because the two values do different things to the machine and a guess
+# that lands on the wrong one is not visible in the output of a run that worked.
+#
+# THE ACKNOWLEDGEMENT TAKES THE NAME OF A FINDING. A bare flag — --force, --yes,
+# --skip-recon — would be reached for by someone who has read far enough to find it and
+# not far enough to know what it switched off, and it would still be there on every
+# later run. Naming the finding means the argument says what is being accepted, and an
+# acknowledgement of a finding that is not there is refused (see recon_gate), so it
+# cannot be kept in a runbook as a permanent `yes`.
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
+      --machine)
+        [ "$#" -ge 2 ] || { warn "--machine takes a value: managed or unmanaged"; usage >&2; exit 1; }
+        case "$2" in
+          managed|unmanaged) DECLARATION="$2" ;;
+          *) warn "--machine takes managed or unmanaged, not \`$2\`"; usage >&2; exit 1 ;;
+        esac
+        shift 2
+        ;;
+      --acknowledge)
+        [ "$#" -ge 2 ] || { warn "--acknowledge takes the name of a finding"; usage >&2; exit 1; }
+        case "$2" in
+          enrolment) ACKNOWLEDGED="$2" ;;
+          *) warn "there is no finding called \`$2\` to acknowledge"; usage >&2; exit 1 ;;
+        esac
+        shift 2
+        ;;
       *)
         warn "unknown argument: $1"
         usage >&2
@@ -349,6 +625,13 @@ parse_args() {
         ;;
     esac
   done
+
+  if [ -z "$DECLARATION" ]; then
+    warn "say which kind of machine this is: --machine managed, or --machine unmanaged."
+    warn "It is declared rather than detected, and there is no default."
+    usage >&2
+    exit 1
+  fi
 }
 
 main() {
@@ -358,7 +641,23 @@ main() {
   require_tty || exit $?
 
   platform="$(detect_platform)" || exit $?
+
+  recon_probe "$platform"
+  recon_gate || exit $?
+
+  # The managed route stops here, with the verdict and nothing else — including which
+  # system this is, which is the first of the seven facts and is printed below rather
+  # than above for that reason. What the rest of this script does is put a package
+  # manager and a decryptor on the machine and write the personal bootstrap key into
+  # ~/.ssh, and a run that fell through to it would be doing all of that on a machine
+  # declared to be centrally managed.
+  if [ "$DECLARATION" = "managed" ]; then
+    recon_verdict
+    exit 0
+  fi
+
   log "this is $platform"
+  recon_report
 
   ensure_age "$platform" || exit $?
   restore_key || exit $?
