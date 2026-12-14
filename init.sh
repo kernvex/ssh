@@ -104,8 +104,9 @@ Takes a machine from nothing to the personal bootstrap key, decrypted at
   -h, --help               Show help
 
 A vault in the older format also needs `ansible-vault`. On a Mac that is installed with
-Homebrew if it is missing. On Ubuntu, install Ansible first: without it, and without a
-Homebrew to get it from, the run stops before it installs anything.
+Homebrew if it is missing, unless `age` is already there and Homebrew is not on PATH.
+On Ubuntu, install Ansible first: without it, and without a Homebrew to get it from, the
+run stops before it installs anything.
 
 The declaration is required and has no default: which kind of machine this is, is
 stated and never guessed. There is no way to name the vault: it is always the one
@@ -492,8 +493,9 @@ key_path() { printf '%s\n' "${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519
 # A KEY THAT IS ALREADY THERE ENDS THE QUESTION. No vault is opened on that run, so what
 # is wrong with this one does not matter to it.
 #
-# A CLONE WITH NO HELPER IN IT is the one thing left to the decrypt script, which refuses
-# it by name. There is nothing here to ask about the format without it.
+# A CLONE MISSING THE HELPER OR THE DECRYPT SCRIPT is not caught here. Each is refused by
+# name later, which can be after `age` is installed. Without the helper there is nothing
+# to ask about the format.
 vault_gate() { # <platform>
   local here vault fmt
   [ ! -e "$(key_path)" ] || return 0

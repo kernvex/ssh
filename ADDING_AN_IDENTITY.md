@@ -383,9 +383,9 @@ The facts, relayed into this repo rather than established in it:
   the standard scrypt stanza, and `age`'s own testdata encrypts a file with
   `-j batchpass` and then decrypts that same file through an interactive prompt. One
   vault, either route — so this would not fork the vaults in two.
-- The plugin's own usage text, in `cmd/age-plugin-batchpass/plugin-batchpass.go`, opens
-  with "WARNING: IN 90% OF CASES, YOU DON'T NEED THIS PLUGIN." It goes on to say that most
-  applications should use native keys instead, and its man page says the same.
+- The plugin's own usage text, in `cmd/age-plugin-batchpass/plugin-batchpass.go`, warns
+  "IN 90% OF CASES, YOU DON'T NEED THIS PLUGIN." It and the man page both say that most
+  applications should use native keys instead.
 
 **It is deliberately unused, and nothing here implements it.** Nothing in this tree
 opens a key vault unattended. There is no launchd agent and no CI workflow that opens
