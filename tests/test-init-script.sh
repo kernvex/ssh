@@ -1158,6 +1158,19 @@ hasnt "a Homebrew at the prefix is used rather than re-installed" "$(probe)" "CA
 has   "and \`age\` is installed with it" "$(probe)" "CALL brew install age"
 is    "and the key is restored"          "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
+# The same machine with \`age\` already in that Homebrew. It was installed all along and
+# only PATH was hiding it, so there is nothing to install.
+PREFIX_AGE="$T/brew-prefix-with-age"; mkdir -p "$PREFIX_AGE/bin"
+cp "$PREFIX_OK/bin/brew" "$BIN/age" "$PREFIX_AGE/bin/"
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" prefix-age)"; SP_STAGE="$(stage prefix-age)"; SP_PREFIX="$PREFIX_AGE"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-prefix-age"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is    "with \`age\` in that Homebrew already the run succeeds" "0" "$(rc)"
+hasnt "and nothing is installed"         "$(probe)" "CALL brew install"
+has   "because it was left alone"        "$out" "\`age\` is already here"
+is    "and the key is restored"          "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
 echo "== the vault is the one beside the script, not the one in the working directory =="
 # `./id_ed25519.vault` is what the older scripts here default to. A file of that name
 # in whatever directory somebody happened to be in is then handed to a decryptor, and
@@ -1197,15 +1210,40 @@ spawn >/dev/null
 is "the key is that clone's own vault" "$RELOCATED" \
    "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
-echo "== a clone with no vault in it says so, and writes nothing =="
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage no-vault none)"; SP_ARGS="$UNMANAGED"
-SP_HOME="$T/home-no-vault"; mkdir -p "$SP_HOME"
-uname_stub "$BIN" Darwin
-out="$(spawn)"
-is     "it refuses"                      "1" "$(rc)"
-has    "naming the path it looked at"    "$out" "$SP_STAGE/id_ed25519.vault"
-is     "and no decryptor ran"            "" "$(grep -c '^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
-absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+echo "== a vault that nothing could open is refused before anything is installed =="
+# No vault, and a vault in no known format, on both systems and on machines with no
+# \`age\`. Each has an installer within reach, so the empty call log is what the run
+# decided. The exit codes alone pin nothing: both were the same when the refusal came
+# after the install.
+for sys in Darwin Linux; do
+  for v in none garbage; do
+    reset_spawn; SP_STUBS="$(fresh "$NO_AGE" "early-$sys-$v")"; SP_STAGE="$(stage "early-$sys-$v" "$v")"; SP_ARGS="$UNMANAGED"
+    SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-early-$sys-$v"; mkdir -p "$SP_HOME"
+    uname_stub "$SP_STUBS" "$sys"
+    out="$(spawn)"
+    case "$v" in
+      none)    is  "$sys, no vault: it refuses with 1" "1" "$(rc)"
+               has "naming the path it looked at"      "$out" "there is no vault beside this script at $SP_STAGE/id_ed25519.vault" ;;
+      garbage) is  "$sys, no known format: it refuses with 5" "5" "$(rc)"
+               is  "with the helper's reason given once" "1" \
+                   "$(printf '%s\n' "$out" | grep -c 'is in no format this knows')" ;;
+    esac
+    has    "saying the machine is as it was"   "$out" "Nothing has been installed and nothing written."
+    is     "and nothing at all was called"     "" "$(probe)"
+    absent "and no key was written"            "$SP_HOME/.ssh/kernvex_id_ed25519"
+  done
+done
+
+# With the key already there neither vault is a question the run has.
+for v in none garbage; do
+  reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage "early-already-$v" "$v")"; SP_ARGS="$UNMANAGED"
+  SP_HOME="$T/home-early-already-$v"; mkdir -p "$SP_HOME/.ssh"
+  printf '%s\n' "ALREADY-THERE" > "$SP_HOME/.ssh/kernvex_id_ed25519"
+  uname_stub "$BIN" Darwin
+  out="$(spawn)"
+  is "an existing key comes first ($v)"  "0" "$(rc)"
+  is "and is untouched"                  "ALREADY-THERE" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519")"
+done
 
 echo "== either vault format opens through the one entry point =="
 reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-ansible ansible)"; SP_ARGS="$UNMANAGED"
@@ -1355,9 +1393,9 @@ is     "the helper's answer is the one acted on" "5" "$(rc)"
 has    "for the tool it named"               "$out" "this vault needs \`ansible-vault\`"
 is     "and nothing at all was called"       "" "$(probe)"
 
-echo "== what the early check cannot answer is left to the decrypt script, and said once =="
-# A clone with no helper in it, and a vault in no format at all. The decrypt script
-# already refuses both by name, so the check says nothing about either of them.
+echo "== a clone with no helper in it is left to the decrypt script =="
+# Without the helper the early check has nothing to ask, and the decrypt script already
+# refuses this by name.
 reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" no-helper)"; SP_STAGE="$(stage no-helper)"; SP_ARGS="$UNMANAGED"
 rm -f "$SP_STAGE/vault-open.sh"
 SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-no-helper"; mkdir -p "$SP_HOME"
@@ -1366,15 +1404,6 @@ out="$(spawn)"
 is     "with no helper it refuses"           "5" "$(rc)"
 has    "saying what is missing"              "$out" "vault-open.sh is missing from beside this script"
 hasnt  "and not through the shell's own error" "$out" "No such file"
-absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
-
-reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" garbage-ubuntu)"; SP_STAGE="$(stage garbage-ubuntu garbage)"; SP_ARGS="$UNMANAGED"
-SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-garbage-ubuntu"; mkdir -p "$SP_HOME"
-uname_stub "$SP_STUBS" Linux
-out="$(spawn)"
-is     "with no format it refuses"           "5" "$(rc)"
-is     "with the helper's reason given once" "1" \
-       "$(printf '%s\n' "$out" | grep -c 'is in no format this knows')"
 absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
 
 echo "== a key that is already there is left alone =="
@@ -1400,22 +1429,21 @@ has   "and it says the key was already there" "$out" "the key is already at"
 # is its own success line.
 hasnt "and the decrypt script was never invoked" "$out" "SSH key ready"
 
-echo "== a vault in no format at all fails with this script's own exit code =="
+echo "== the decrypt script's failure is this script's own exit code =="
 # The delegate has an exit-code scheme of its own, and three of its numbers are numbers
 # this script has already spent. Its 2 is a file that is not a vault; this script's 2 is
 # "there was no terminal, nothing was attempted". Passing a status through is one
 # character of code and leaves a caller holding a number without knowing whose scheme it
-# belongs to — and the recon gate that comes next reads these codes.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage garbage-vault garbage)"; SP_ARGS="$UNMANAGED"
-SP_HOME="$T/home-garbage"; mkdir -p "$SP_HOME"
+# belongs to. A stand-in gives the 2, because a vault that would is refused earlier.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage delegate-fails)"; SP_ARGS="$UNMANAGED"
+printf '%s\n' '#!/bin/bash' 'exit 2' > "$SP_STAGE/decrypt_ssh_vault.sh"
+SP_HOME="$T/home-delegate-fails"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 out="$(spawn)"
 is     "it refuses with 5, not with the delegate's 2" "5" "$(rc)"
 hasnt  "and does not report that it is done"          "$out" "init: done."
 has    "while reporting the delegate's own status"    "$out" "exited 2"
 absent "and no key was written"                       "$SP_HOME/.ssh/kernvex_id_ed25519"
-is     "and no decryptor was reached"                 "" \
-       "$(grep -c '^CALL age\|^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
 
 echo "== the delegate is run with no terminal on its standard input =="
 # The real decrypt script never looks at its stdin and nothing it does afterwards

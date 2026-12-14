@@ -201,9 +201,10 @@ refused rather than ignored, so it cannot be kept in a runbook as a standing yes
 
 Exit codes: `0` the declaration is satisfied, `1` the command line or this clone is
 incomplete, `2` no terminal, `3` an unsupported system, `4` `age` could not be
-installed, `5` the vault was not opened, `6` the declaration was refused. A `5` covers
-both a vault whose tool is missing with nothing here to install it, where nothing was
-installed or written, and a decrypt step that ran and failed.
+installed, `5` the vault was not opened, `6` the declaration was refused. A `5` covers a
+vault in no known format and one whose tool is missing with nothing here to install it,
+where nothing was installed or written, and also a decrypt step that ran and failed. A
+clone with no vault in it is a `1`, and that too is found before anything is installed.
 
 | | |
 |---|---|

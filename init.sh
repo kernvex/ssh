@@ -12,9 +12,9 @@
 # and it restores the key. What comes after that is somebody else's script.
 #
 # A VAULT IN THE OLDER FORMAT ALSO NEEDS `ansible-vault`, and this script does not install
-# it. See vault_gate. In one line: the decrypt script gets it from Homebrew, which on a
-# Mac this run makes sure of, and on an Ubuntu without Homebrew nothing would get it, so
-# the run is refused there before the machine is changed.
+# it. See vault_gate. In one line: the decrypt script gets it from Homebrew, which this
+# run puts on a Mac that has no `age` yet, and on an Ubuntu without Homebrew nothing
+# would get it, so the run is refused there before the machine is changed.
 #
 # SCOPE. It reads a machine, installs a decryptor and opens one vault. Everything else a
 # machine needs belongs to some other script, and nothing here depends on which: every
@@ -48,8 +48,9 @@
 #   2   there is no terminal, so nothing was attempted
 #   3   this system is not one of the two supported
 #   4   `age` is not on the machine and could not be put there
-#   5   the vault was not opened: either the tool its format needs is missing and nothing
-#       here would install it, so nothing was attempted, or the decrypt script failed
+#   5   the vault was not opened: it is in no known format, or the tool its format needs
+#       is missing and nothing here would install it, and in both cases nothing was
+#       attempted, or the decrypt script failed
 #   6   the declaration was refused: `unmanaged`, with enrolment detected here
 #
 # 2, 3 and 4 are deliberately distinct. A missing terminal is fixed by running it
@@ -71,9 +72,9 @@
 # already spent on something else — its 2 is a file that is not a vault, which here
 # would read as "there was no terminal". Passing a status through is the cheapest line of
 # code and leaves a caller holding a number without knowing whose it is, so every failure
-# of the delegate becomes 5 and the delegate's own status is printed instead. The refusal
-# that comes before the delegate is a 5 as well: the vault was not opened, and the message
-# says which of the two it was.
+# of the delegate becomes 5 and the delegate's own status is printed instead. The
+# refusals of a vault that come before the delegate are a 5 as well: the vault was not
+# opened, and the message says why.
 #
 # Portability: bash 3.2, the macOS system bash, and POSIX utilities only. This is the
 # first thing that runs on a machine with nothing installed on it.
@@ -453,19 +454,19 @@ recon_report() {
 # asking about the same file.
 key_path() { printf '%s\n' "${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519}"; }
 
-# WILL THE TOOL THIS VAULT NEEDS BE HERE BY THE TIME IT IS OPENED, asked before anything
-# is installed. Refused when the answer is already no: the vault is in the older format,
-# `ansible-vault` is missing, and nothing this run calls would install it. A run that
-# found that out at the decrypt script would have installed `age` by then, which does not
-# open that vault. The answer is in the vault's first line and on PATH, so it costs
-# nothing to read early.
+# CAN THIS RUN OPEN THE VAULT AT ALL, asked before anything is installed. Refused when the
+# answer is already no, for one of three reasons: there is no vault beside this script, it
+# is in no known format, or it needs an `ansible-vault` that is missing and that nothing
+# this run calls would install. A run that found any of these out later would have
+# installed `age` by then for nothing. The answer is in the vault's first line and on
+# PATH, so it costs nothing to read early.
 #
-# THAT IS AN UBUNTU WITH NO HOMEBREW, AND NEVER A MAC. This script does not install Ansible
-# itself, but decrypt_ssh_vault.sh does, with Homebrew, wherever it finds one. On a Mac
-# without `age` ensure_brew puts Homebrew there first, so a Mac with nothing on it ends
-# with the key restored and a refusal would stop a run that works. What it costs is the
-# whole of Ansible installed for one call, until the vault is converted. On Ubuntu `age`
-# comes from apt-get and nothing here installs a Homebrew.
+# THE LAST OF THE THREE IS AN UBUNTU WITH NO HOMEBREW, AND NEVER A MAC. This script does
+# not install Ansible itself, but decrypt_ssh_vault.sh does, with Homebrew, wherever it
+# finds one. On a Mac without `age` ensure_brew puts Homebrew there first, so a Mac with
+# nothing on it ends with the key restored and a refusal would stop a run that works.
+# What it costs is the whole of Ansible installed for one call, until the vault is
+# converted. On Ubuntu `age` comes from apt-get and nothing here installs a Homebrew.
 #
 # A Mac with `age` and no Homebrew on PATH is let through as well, and is not changed
 # either: there is no `age` to install, and the decrypt script refuses by name.
@@ -473,26 +474,36 @@ key_path() { printf '%s\n' "${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519
 # THE FORMAT IS vault-open.sh'S ANSWER, through the same function the decrypt script
 # asks. A header matched here would be a second answer to the same question.
 #
-# A KEY THAT IS ALREADY THERE ENDS THE QUESTION. No vault is opened on that run, so a tool
-# it would have needed is not missing from anything.
+# A KEY THAT IS ALREADY THERE ENDS THE QUESTION. No vault is opened on that run, so what
+# is wrong with this one does not matter to it.
 #
-# ONLY THE MISSING TOOL IS REFUSED HERE. A clone with no vault in it, or no helper, or a
-# vault in no known format, goes on to restore_key and the decrypt script, which already
-# refuse each of those by name. The helper's own message is dropped for the same reason:
-# it is printed there, and printing it here as well would say it twice.
+# A CLONE WITH NO HELPER IN IT is the one thing left to the decrypt script, which refuses
+# it by name. There is nothing here to ask about the format without it.
 vault_gate() { # <platform>
-  local here fmt
-  [ "$1" != "macos" ] || return 0
-  command -v brew >/dev/null 2>&1 && return 0
-  command -v ansible-vault >/dev/null 2>&1 && return 0
+  local here vault fmt
   [ ! -e "$(key_path)" ] || return 0
 
   here="$(script_dir)"
+  vault="$here/id_ed25519.vault"
+  if [ ! -r "$vault" ]; then
+    warn "there is no vault beside this script at $vault."
+    warn "This clone is incomplete. Nothing has been installed and nothing written."
+    return 1
+  fi
+
   [ -r "$here/vault-open.sh" ] || return 0
   # shellcheck source=./vault-open.sh
   . "$here/vault-open.sh"
-  fmt="$(vault_format "$here/id_ed25519.vault" 2>/dev/null)" || return 0
+  # The helper says what is wrong with the file, on stderr.
+  if ! fmt="$(vault_format "$vault")"; then
+    warn "the vault was not opened. Nothing has been installed and nothing written."
+    return 5
+  fi
+
   [ "$fmt" = "ansible-vault" ] || return 0
+  [ "$1" != "macos" ] || return 0
+  command -v brew >/dev/null 2>&1 && return 0
+  command -v ansible-vault >/dev/null 2>&1 && return 0
 
   warn "this vault needs \`ansible-vault\`, which is not on PATH, and nothing here would"
   warn "install it. Nothing has been installed and nothing written."
@@ -559,6 +570,12 @@ ensure_age() { # <platform>
   case "$1" in
     macos)
       ensure_brew || return $?
+      # Looked for again, because ensure_brew may have just put a Homebrew on PATH that
+      # had `age` in it all along.
+      if command -v age >/dev/null 2>&1; then
+        log "\`age\` is already here, in Homebrew; leaving it alone"
+        return 0
+      fi
       log "installing \`age\` with Homebrew"
       brew install age || true
       ;;
@@ -624,11 +641,7 @@ restore_key() {
     return 0
   fi
 
-  if [ ! -r "$vault" ]; then
-    warn "there is no vault beside this script at $vault."
-    warn "This clone is incomplete; nothing was decrypted."
-    return 1
-  fi
+  # That there is a vault was settled by vault_gate, before anything was installed.
   if [ ! -x "$decrypt" ]; then
     warn "decrypt_ssh_vault.sh is missing from beside this script, or is not"
     warn "executable: $decrypt. This clone is incomplete; nothing was decrypted."
