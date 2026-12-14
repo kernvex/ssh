@@ -24,9 +24,9 @@
 # explicitly, stdin is /dev/null so no prompt can block or be answered yes, and the
 # vaults are minted here from obvious dummy text. No
 # real vault is read, no real key is written and no packet leaves. The bootstrap script
-# is NEVER run whole — it clones a repo and runs an installer. Only the one function
-# this change touched is called, in a subshell, by sourcing the script with its `main`
-# suppressed.
+# is NEVER run whole — it clones a repo and runs an installer. It is sourced in a
+# subshell, which runs its argument loop and not its `main`, and the two functions that
+# deal with the vault are called from there: `ensure_vault_tool` and `decrypt_key`.
 #
 # Portability: bash 3.2, the macOS system bash.
 set -uo pipefail
@@ -91,6 +91,13 @@ ONLY_AGE="$T/bin-age-only"; mkdir -p "$ONLY_AGE"
 cp "$BIN/age" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$BIN/mktemp" "$ONLY_AGE/"
 ONLY_ANSIBLE="$T/bin-ansible-only"; mkdir -p "$ONLY_ANSIBLE"
 cp "$BIN/ansible-vault" "$BIN/brew" "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$BIN/mktemp" "$ONLY_ANSIBLE/"
+
+# A machine with neither decryptor and no Homebrew, and one whose Homebrew fails.
+NO_TOOLS="$T/bin-no-tools"; mkdir -p "$NO_TOOLS"
+cp "$BIN/ssh-keygen" "$BIN/ssh-keyscan" "$BIN/ssh" "$BIN/mktemp" "$NO_TOOLS/"
+BREW_FAILS="$T/bin-brew-fails"; mkdir -p "$BREW_FAILS"
+cp "$NO_TOOLS"/* "$BIN/brew" "$BREW_FAILS/"
+echo 'exit 1' >> "$BREW_FAILS/brew"
 
 # THE WHOLE PATH is a stub directory plus this one, which holds a symlink per utility
 # the scripts under test actually call, and nothing else. Prepending to the real PATH
@@ -191,6 +198,18 @@ echo "== an age vault does NOT drag ansible onto the machine =="
 is  "it succeeds with no ansible-vault on PATH" "0" \
     "$(rc_of "$ONLY_AGE" --vault-file "$V/age.vault" --output-key "$T/key-only-age")"
 hasnt "and brew was never asked to install anything" "$(cat "$PROBE_LOG")" "CALL brew"
+
+echo "== a missing tool is exit 3, and a missing \`age\` says which script installs it =="
+# The helper's own scheme: 3 is a tool to install, 1 is a passphrase to type again.
+: > "$PROBE_LOG"
+res="$(run "$ONLY_ANSIBLE" --vault-file "$V/age.vault" --output-key "$T/key-no-age")"
+is  "a missing age exits 3"    "3" "$(rc_of "$ONLY_ANSIBLE" --vault-file "$V/age.vault" --output-key "$T/key-no-age")"
+has "pointing at init.sh"      "$res" "init.sh"
+hasnt "and installs nothing"   "$(cat "$PROBE_LOG")" "CALL brew"
+is  "a missing ansible-vault with no Homebrew exits 3" "3" \
+    "$(rc_of "$NO_TOOLS" --vault-file "$V/ansible.vault" --output-key "$T/key-no-ansible")"
+is  "and so does one Homebrew could not install" "3" \
+    "$(rc_of "$BREW_FAILS" --vault-file "$V/ansible.vault" --output-key "$T/key-brew-fails")"
 
 echo "== a file that is not a vault reaches no decryptor =="
 # The loosened side at this call site. A non-zero exit would also be produced by
@@ -312,6 +331,12 @@ has "an ansible-vault vault with no ansible installs it" "$(cat "$PROBE_LOG")" "
 res="$(boot "$ONLY_ANSIBLE" "$V/age.vault")"
 hasnt "an age vault installs nothing"                   "$(cat "$PROBE_LOG")" "CALL brew"
 has  "and refuses by naming the tool it needs"          "$res" "\`age\` is not installed"
+has  "and the script that installs it"                  "$res" "init.sh"
+boot_tool_rc() { # <stub-dir> <vault-file>
+  ( boot "$1" "$2" >/dev/null; echo $? )
+}
+is   "with the helper's code for a missing tool"        "3" "$(boot_tool_rc "$ONLY_ANSIBLE" "$V/age.vault")"
+is   "which a failed Homebrew install gets too"         "3" "$(boot_tool_rc "$BREW_FAILS" "$V/ansible.vault")"
 
 : > "$PROBE_LOG"
 boot "$BIN" "$V/ansible.vault" >/dev/null
@@ -331,8 +356,8 @@ has "--skip-decrypt still installs the tool the vault needs" "$(cat "$PROBE_LOG"
     "CALL brew install ansible"
 
 echo "== it takes no passphrase to forward =="
-# The LOOSENED side here. This script's own flag is what put the secret on the command
-# line of the one command a new machine is set up with, and it is gone too.
+# The LOOSENED side here. This script's own flag put the secret on the command line of a
+# process that runs for the whole setup, and it is gone too.
 res="$(boot_out "$BIN" --vault-file "$V/ansible.vault" --vault-pass hunter2)"
 is  "the flag is refused"              "1" \
     "$(boot_rc "$BIN" --vault-file "$V/ansible.vault" --vault-pass hunter2)"
@@ -351,8 +376,8 @@ echo "== and the call it forwards carries the vault and the key path, and nothin
 # The TIGHTENED side, and the only case that sees the forwarded argv. A STAGED copy,
 # because decrypt_key resolves the decryptor beside the bootstrap rather than through
 # PATH, so a fake decryptor has to be beside a copy of the script. `env -i` because
-# line 20 reads ESETUP_SSH_IDENTITY from the environment: inherited, this machine's own
-# value would decide where the test believes the key goes.
+# the script reads ESETUP_SSH_IDENTITY from the environment: inherited, this machine's
+# own value would decide where the test believes the key goes.
 STAGE="$T/stage"; mkdir -p "$STAGE"
 cp "$BOOTSTRAP" "$ROOT/vault-open.sh" "$STAGE/"
 cat > "$STAGE/decrypt_ssh_vault.sh" <<'D'

@@ -282,7 +282,8 @@ U
 # THE FIXTURE VALUES ARE OBVIOUS FIXTURES — a 99.9 that no release carries, an
 # example.com realm, an extension under com.example — so that a report built by echoing
 # a probe's raw output back can be told apart from a report built by reading it. The
-# cases assert the sentinels never appear.
+# cases assert that the realm and the extension never appear. The 99.9 does: a plain
+# version number is the one thing a probe says that is printed as it came.
 FIXTURE_EXTENSION="com.example.fixture-probe"
 FIXTURE_REALM="fixture.example.com"
 
@@ -328,14 +329,13 @@ P
   return 0
 }
 
-# A probe that answers nothing and then fails, which is every reason one of these tools
-# exits non-zero: no such subcommand, nothing to report, a privilege the run has not got.
-probe_fails() { # <dir> <tool>
+# A probe that fails, which is every reason one of these tools exits non-zero: no such
+# subcommand, a service that is not running, a privilege the run has not got. With no
+# third argument it prints nothing, which is the failure that looks like "none".
+probe_fails() { # <dir> <tool> [what it prints first]
   mk_stubs "$1" "$2"
-  cat >> "$1/$2" <<E
-printf 'this is not an answer to anything\n'
-exit 1
-E
+  [ -z "${3:-}" ] || printf '%s\n' "printf '%s\\n' '$3'" >> "$1/$2"
+  printf '%s\n' 'exit 1' >> "$1/$2"
   return 0
 }
 
@@ -680,15 +680,21 @@ is "a staged vault is the fixture and not the real one" "$PLAIN" \
 # consequence is that dropping the closed stdin at the delegate's call site would not
 # hang either — which is why that call site is pinned by the stand-in decryptor further
 # down rather than by this.
+#
+# THE SLEEP IS REACHED THROUGH THIS RUN'S OWN TEMP ROOT, because `pgrep -f` searches the
+# whole machine. Matching a plain `/bin/sleep 60` also found the one belonging to a second
+# copy of this suite running at the same time, and failed a run that had cleaned up. The
+# link keeps the name `sleep`, which a multi-call binary picks its behaviour by.
+WATCHDOG_SLEEP="$T/watchdog/sleep"; mkdir -p "$T/watchdog"; ln -s /bin/sleep "$WATCHDOG_SLEEP"
 reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage watchdog)"
-SP_SOURCE='/bin/sleep 60; echo SHOULD-NEVER-GET-HERE'
+SP_SOURCE="$WATCHDOG_SLEEP 60; echo SHOULD-NEVER-GET-HERE"
 out="$(spawn)"
 is    "a spawn that does not finish is killed"  "124" "$(rc)"
 has   "and says so"                             "$out" "WATCHDOG"
 hasnt "rather than reaching its next line"      "$out" "SHOULD-NEVER-GET-HERE"
 # The grandchild, not the subshell. `script` and what it started are two generations
 # below the process the watchdog holds a pid for.
-is    "and nothing it started is left running"  "" "$(pgrep -f '/bin/sleep 60' 2>/dev/null)"
+is    "and nothing it started is left running"  "" "$(pgrep -f "$WATCHDOG_SLEEP 60" 2>/dev/null)"
 
 echo "== a run with no terminal refuses, and leaves nothing behind =="
 # The reason the gate exists: both decryptors read their passphrase from the terminal
@@ -825,7 +831,7 @@ reset_spawn; SP_STUBS="$(fresh "$NO_AGE" probe-fails)"; SP_STAGE="$(stage probe-
 SP_HOME="$T/home-probe-fails"; mkdir -p "$SP_HOME"
 uname_stub  "$SP_STUBS" Darwin
 mac_probes  "$SP_STUBS" No No On no
-probe_fails "$SP_STUBS" profiles
+probe_fails "$SP_STUBS" profiles 'this is not an answer to anything'
 out="$(spawn)"
 is  "the probe's status does not end the run" "0" "$(rc)"
 has "and the fact it could not answer says so" "$out" "enrolment: not determined"
@@ -833,6 +839,92 @@ has "and the fact it could not answer says so" "$out" "enrolment: not determined
 # not a recon that gave up.
 has "while the others are still read"          "$out" "disk encryption: on"
 is  "and the key is restored"                  "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+# EVERY PROBE, FAILING IN SILENCE. The empty output of a probe that failed is not the
+# empty output of one with nothing to list, and only the exit status tells them apart.
+# The other half is pinned by the two reports above, whose machines have no extension and
+# no realm and say \`none detected\`.
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-fail-mac)"; SP_STAGE="$(stage probes-fail-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+for p in profiles fdesetup systemextensionsctl; do probe_fails "$SP_STUBS" "$p"; done
+probe_fails "$SP_STUBS" sw_vers 99.9
+out="$(spawn)"
+is    "with every macOS probe failing the run proceeds" "0" "$(rc)"
+has   "enrolment is unanswered"         "$out" "enrolment: not determined"
+has   "and zero-touch"                  "$out" "zero-touch: not determined"
+has   "and disk encryption"             "$out" "disk encryption: not determined"
+has   "and endpoint agents"             "$out" "endpoint agents: not determined"
+hasnt "and no version is reported"      "$out" "99.9"
+
+# A negative answer printed before the failure is not believed either.
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-half-mac)"; SP_STAGE="$(stage probes-half-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" profiles 'MDM enrollment: No'
+probe_fails "$SP_STUBS" fdesetup 'FileVault is Off.'
+out="$(spawn)"
+has   "a No before the failure is not believed" "$out" "enrolment: not determined"
+has   "nor disk encryption"             "$out" "disk encryption: not determined"
+
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-fail-linux)"; SP_STAGE="$(stage probes-fail-linux)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"
+uname_stub "$SP_STUBS" Linux
+for p in realm lsblk; do probe_fails "$SP_STUBS" "$p"; done
+out="$(spawn)"
+is    "with both Ubuntu probes failing the run proceeds" "0" "$(rc)"
+has   "enrolment is unanswered"         "$out" "enrolment: not determined"
+has   "and disk encryption"             "$out" "disk encryption: not determined"
+
+echo "== a finding counts even when the probe that printed it then failed =="
+# The other side of the rule. Enrolment that was named is enrolment, and dropping it over
+# an exit status would let \`unmanaged\` through on a managed machine.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" yes-fails)"; SP_STAGE="$(stage yes-fails)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-yes-fails"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" profiles 'MDM enrollment: Yes'
+out="$(spawn)"
+is     "a Yes from a failing profiles refuses" "6" "$(rc)"
+has    "naming the finding"              "$out" "the finding: enrolment: detected"
+hasnt  "and installs nothing"            "$(probe)" "CALL brew"
+absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" realm-fails)"; SP_STAGE="$(stage realm-fails)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-realm-fails"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+probe_fails "$SP_STUBS" realm "$FIXTURE_REALM"
+out="$(spawn)"
+is     "a domain from a failing realm refuses" "6" "$(rc)"
+has    "naming the finding"              "$out" "the finding: enrolment: detected"
+hasnt  "and installs nothing"            "$(probe)" "CALL apt-get"
+absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# The three findings that gate nothing follow the same rule.
+reset_spawn; SP_STUBS="$(fresh "$BIN" found-fails-mac)"; SP_STAGE="$(stage found-fails-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" fdesetup 'FileVault is On.'
+probe_fails "$SP_STUBS" systemextensionsctl '--- com.apple.system_extension.endpoint_security'
+out="$(spawn)"
+has    "FileVault being on"              "$out" "disk encryption: on"
+has    "an endpoint extension"           "$out" "endpoint agents: detected"
+reset_spawn; SP_STUBS="$(fresh "$BIN" found-fails-linux)"; SP_STAGE="$(stage found-fails-linux)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"
+uname_stub "$SP_STUBS" Linux
+probe_fails "$SP_STUBS" lsblk crypt
+has    "and an encrypted volume"         "$(spawn)" "disk encryption: on"
+
+echo "== the macOS version is printed only when it is a plain version number =="
+VSTAGE="$(stage version)"; VBIN="$T/bin-version"; mkdir -p "$VBIN"
+version_line() { # <what sw_vers prints, as a printf format>
+  reset_spawn; SP_STUBS="$VBIN"; SP_STAGE="$VSTAGE"
+  mk_stubs "$VBIN" sw_vers
+  printf '%s\n' "printf '$1'" >> "$VBIN/sw_vers"
+  SP_SOURCE='recon_probe macos; printf "OS=[%s]\n" "$RECON_OS"'
+  spawn
+}
+has "a version is printed"                 "$(version_line '99.9.1\n')"             "OS=[macOS 99.9.1]"
+has "a second line drops the whole answer" "$(version_line '99.9\nFIXTURE-NOISE\n')" "OS=[macOS]"
+has "even when it is a number too"         "$(version_line '99.9\n88.8\n')"         "OS=[macOS]"
+has "and so do words"                      "$(version_line 'Version 99.9\n')"        "OS=[macOS]"
+has "and dots with no number between them" "$(version_line '99..9\n')"              "OS=[macOS]"
 
 echo "== the enrolment lines are found by a substring of their labels =="
 # Not by the whole label. `MDM` and `DEP` each appear in one of those two lines and in
@@ -1103,6 +1195,19 @@ hasnt "a Homebrew at the prefix is used rather than re-installed" "$(probe)" "CA
 has   "and \`age\` is installed with it" "$(probe)" "CALL brew install age"
 is    "and the key is restored"          "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
+# The same machine with \`age\` already in that Homebrew. It was installed all along and
+# only PATH was hiding it, so there is nothing to install.
+PREFIX_AGE="$T/brew-prefix-with-age"; mkdir -p "$PREFIX_AGE/bin"
+cp "$PREFIX_OK/bin/brew" "$BIN/age" "$PREFIX_AGE/bin/"
+reset_spawn; SP_STUBS="$(fresh "$NO_BREW" prefix-age)"; SP_STAGE="$(stage prefix-age)"; SP_PREFIX="$PREFIX_AGE"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-prefix-age"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+out="$(spawn)"
+is    "with \`age\` in that Homebrew already the run succeeds" "0" "$(rc)"
+hasnt "and nothing is installed"         "$(probe)" "CALL brew install"
+has   "because it was left alone"        "$out" "\`age\` is already here"
+is    "and the key is restored"          "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
 echo "== the vault is the one beside the script, not the one in the working directory =="
 # `./id_ed25519.vault` is what the older scripts here default to. A file of that name
 # in whatever directory somebody happened to be in is then handed to a decryptor, and
@@ -1142,15 +1247,40 @@ spawn >/dev/null
 is "the key is that clone's own vault" "$RELOCATED" \
    "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
 
-echo "== a clone with no vault in it says so, and writes nothing =="
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage no-vault none)"; SP_ARGS="$UNMANAGED"
-SP_HOME="$T/home-no-vault"; mkdir -p "$SP_HOME"
-uname_stub "$BIN" Darwin
-out="$(spawn)"
-is     "it refuses"                      "1" "$(rc)"
-has    "naming the path it looked at"    "$out" "$SP_STAGE/id_ed25519.vault"
-is     "and no decryptor ran"            "" "$(grep -c '^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
-absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+echo "== a vault that nothing could open is refused before anything is installed =="
+# No vault, and a vault in no known format, on both systems and on machines with no
+# \`age\`. Each has an installer within reach, so the empty call log is what the run
+# decided. The exit codes alone pin nothing: both were the same when the refusal came
+# after the install.
+for sys in Darwin Linux; do
+  for v in none garbage; do
+    reset_spawn; SP_STUBS="$(fresh "$NO_AGE" "early-$sys-$v")"; SP_STAGE="$(stage "early-$sys-$v" "$v")"; SP_ARGS="$UNMANAGED"
+    SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-early-$sys-$v"; mkdir -p "$SP_HOME"
+    uname_stub "$SP_STUBS" "$sys"
+    out="$(spawn)"
+    case "$v" in
+      none)    is  "$sys, no vault: it refuses with 1" "1" "$(rc)"
+               has "naming the path it looked at"      "$out" "there is no vault beside this script at $SP_STAGE/id_ed25519.vault" ;;
+      garbage) is  "$sys, no known format: it refuses with 5" "5" "$(rc)"
+               is  "with the helper's reason given once" "1" \
+                   "$(printf '%s\n' "$out" | grep -c 'is in no format this knows')" ;;
+    esac
+    has    "saying the machine is as it was"   "$out" "Nothing has been installed and nothing written."
+    is     "and nothing at all was called"     "" "$(probe)"
+    absent "and no key was written"            "$SP_HOME/.ssh/kernvex_id_ed25519"
+  done
+done
+
+# With the key already there neither vault is a question the run has.
+for v in none garbage; do
+  reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage "early-already-$v" "$v")"; SP_ARGS="$UNMANAGED"
+  SP_HOME="$T/home-early-already-$v"; mkdir -p "$SP_HOME/.ssh"
+  printf '%s\n' "ALREADY-THERE" > "$SP_HOME/.ssh/kernvex_id_ed25519"
+  uname_stub "$BIN" Darwin
+  out="$(spawn)"
+  is "an existing key comes first ($v)"  "0" "$(rc)"
+  is "and is untouched"                  "ALREADY-THERE" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519")"
+done
 
 echo "== either vault format opens through the one entry point =="
 reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fmt-ansible ansible)"; SP_ARGS="$UNMANAGED"
@@ -1300,9 +1430,9 @@ is     "the helper's answer is the one acted on" "5" "$(rc)"
 has    "for the tool it named"               "$out" "this vault needs \`ansible-vault\`"
 is     "and nothing at all was called"       "" "$(probe)"
 
-echo "== what the early check cannot answer is left to the decrypt script, and said once =="
-# A clone with no helper in it, and a vault in no format at all. The decrypt script
-# already refuses both by name, so the check says nothing about either of them.
+echo "== a clone with no helper in it is left to the decrypt script =="
+# Without the helper the early check has nothing to ask, and the decrypt script already
+# refuses this by name.
 reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" no-helper)"; SP_STAGE="$(stage no-helper)"; SP_ARGS="$UNMANAGED"
 rm -f "$SP_STAGE/vault-open.sh"
 SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-no-helper"; mkdir -p "$SP_HOME"
@@ -1311,15 +1441,6 @@ out="$(spawn)"
 is     "with no helper it refuses"           "5" "$(rc)"
 has    "saying what is missing"              "$out" "vault-open.sh is missing from beside this script"
 hasnt  "and not through the shell's own error" "$out" "No such file"
-absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
-
-reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" garbage-ubuntu)"; SP_STAGE="$(stage garbage-ubuntu garbage)"; SP_ARGS="$UNMANAGED"
-SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-garbage-ubuntu"; mkdir -p "$SP_HOME"
-uname_stub "$SP_STUBS" Linux
-out="$(spawn)"
-is     "with no format it refuses"           "5" "$(rc)"
-is     "with the helper's reason given once" "1" \
-       "$(printf '%s\n' "$out" | grep -c 'is in no format this knows')"
 absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
 
 echo "== a key that is already there is left alone =="
@@ -1345,22 +1466,21 @@ has   "and it says the key was already there" "$out" "the key is already at"
 # is its own success line.
 hasnt "and the decrypt script was never invoked" "$out" "SSH key ready"
 
-echo "== a vault in no format at all fails with this script's own exit code =="
+echo "== the decrypt script's failure is this script's own exit code =="
 # The delegate has an exit-code scheme of its own, and three of its numbers are numbers
 # this script has already spent. Its 2 is a file that is not a vault; this script's 2 is
 # "there was no terminal, nothing was attempted". Passing a status through is one
 # character of code and leaves a caller holding a number without knowing whose scheme it
-# belongs to — and the recon gate that comes next reads these codes.
-reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage garbage-vault garbage)"; SP_ARGS="$UNMANAGED"
-SP_HOME="$T/home-garbage"; mkdir -p "$SP_HOME"
+# belongs to. A stand-in gives the 2, because a vault that would is refused earlier.
+reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage delegate-fails)"; SP_ARGS="$UNMANAGED"
+printf '%s\n' '#!/bin/bash' 'exit 2' > "$SP_STAGE/decrypt_ssh_vault.sh"
+SP_HOME="$T/home-delegate-fails"; mkdir -p "$SP_HOME"
 uname_stub "$BIN" Darwin
 out="$(spawn)"
 is     "it refuses with 5, not with the delegate's 2" "5" "$(rc)"
 hasnt  "and does not report that it is done"          "$out" "init: done."
 has    "while reporting the delegate's own status"    "$out" "exited 2"
 absent "and no key was written"                       "$SP_HOME/.ssh/kernvex_id_ed25519"
-is     "and no decryptor was reached"                 "" \
-       "$(grep -c '^CALL age\|^CALL ansible-vault' "$PROBE_LOG" | grep -v '^0$')"
 
 echo "== the delegate is run with no terminal on its standard input =="
 # The real decrypt script never looks at its stdin and nothing it does afterwards

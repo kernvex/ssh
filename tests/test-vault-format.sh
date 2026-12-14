@@ -38,9 +38,9 @@ set -uo pipefail
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -P "$HERE/.." && pwd)"
 
-# The helper sits at the root in a key-vault repo and under tools/ where a pruned tree
-# is what travels to another machine. Both spellings are tried so this file needs no
-# per-repo edit — which is what lets it be vendored byte-identical.
+# The helper sits at the root of some repos and under tools/ in others. Both places are
+# tried so this file needs no per-repo edit — which is what lets it be vendored
+# byte-identical.
 HELPER=""
 for cand in "$ROOT/vault-open.sh" "$ROOT/tools/vault-open.sh"; do
   [ -r "$cand" ] && { HELPER="$cand"; break; }
@@ -98,6 +98,9 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || exit 2
 case " ${STUB_FAIL:-} " in *" $(basename "$src") "*) exit 1 ;; esac
+# The real tool removes what is there and creates its output 0600, whatever the umask.
+rm -f "$out"; ( umask 077; : > "$out" )
+mode="$(/bin/ls -l "$out")"; printf 'CREATED %s\n' "${mode:0:10}" >> "$log"
 tail -n +2 "$src" > "$out" || exit 1
 ANSIBLE
   chmod +x "$dir/ansible-vault"
@@ -119,6 +122,10 @@ while [ $# -gt 0 ]; do
 done
 [ -n "${src:-}" ] || exit 2
 [ -n "$out" ] || exit 2
+# The real tool opens its output with no mode of its own, so the umask decides, and an
+# output that is already there keeps the mode it has.
+: > "$out"
+mode="$(/bin/ls -l "$out")"; printf 'CREATED %s\n' "${mode:0:10}" >> "$log"
 case " ${STUB_FAIL:-} " in
   # Leaves a half-written output behind, as the real tool is documented to be able to.
   *" $(basename "$src") "*) printf 'partial' > "$out"; exit 1 ;;
@@ -290,11 +297,12 @@ is "every call carried an output flag" "" "$(grep '^CALL ' "$PROBE_LOG" | grep -
 is "three calls, one per vault"        "3" "$(grep -c '^CALL ' "$PROBE_LOG")"
 
 echo "== vault_decrypt: a passphrase file is an ansible-vault-only mechanism =="
-# `ansible-vault` takes --vault-password-file. age(1) documents no flag and no
+# `ansible-vault` takes --vault-password-file. `age` itself has no flag and no
 # environment variable for a passphrase: "the passphrase will be requested
-# interactively". So a caller that hands a passphrase file to an age vault is asking
-# for something that does not exist, and the honest answer is a refusal. Silently
-# dropping it would prompt instead, which is the shape that hangs an unattended run.
+# interactively", says age(1). A first-party plugin does offer a way round the prompt,
+# and the helper deliberately does not use it. So a passphrase file for an age vault is
+# refused. Silently dropping it would prompt instead, which is the shape that hangs an
+# unattended run.
 : > "$PROBE_LOG"
 pf="$T/home/pass"; printf 'not-a-real-passphrase' > "$pf"
 is "ansible-vault takes the passphrase file" \
@@ -323,6 +331,24 @@ out="$T/home/out-failed-age"
 is "a failed age decrypt reports failure" \
    "1" "$(STUB_FAIL="age-binary.vault" rc_of "$BIN" vault_decrypt "$V/age-binary.vault" "$out")"
 is "and the partial output is removed" "absent" "$([ -e "$out" ] && echo present || echo absent)"
+
+echo "== vault_decrypt: the key is never readable by anyone else, not even for a moment =="
+# THE MODE AS THE FILE IS CREATED, recorded by the stub before it writes a byte. A mode
+# set afterwards leaves a gap, and a run killed inside it leaves a key open to the whole
+# machine. The umask is set here, so that a strict one in the caller's shell cannot pass
+# this for the helper.
+created() { # <vault> <output>
+  : > "$PROBE_LOG"
+  ( umask 022; rc_of "$BIN" vault_decrypt "$1" "$2" >/dev/null )
+  sed -n 's/^CREATED //p' "$PROBE_LOG"
+}
+is "age creates the key 0600"           "-rw-------" "$(created "$V/age-binary.vault" "$T/home/m-age")"
+is "and so does ansible-vault, as it always did" \
+   "-rw-------" "$(created "$V/ansible.vault" "$T/home/m-ansible")"
+# The helper is sourced, so a umask it changed would go on applying to its caller.
+is "while the caller's own umask is left as it was" "0022" \
+   "$( umask 022; PATH="$BIN:$FENCE" /bin/bash -c '. "$1"; vault_decrypt "$2" "$3" >/dev/null 2>&1; umask' \
+       _ "$HELPER" "$V/age-binary.vault" "$T/home/m-umask")"
 
 echo "== the contract marker =="
 # The copies of this helper are kept byte-identical. The marker is what a reviewer of

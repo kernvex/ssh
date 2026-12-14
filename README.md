@@ -101,7 +101,7 @@ them: `profiles`, `fdesetup` and the rest read this machine's own state, so the 
 never runs one. `fdesetup status`'s two answers are quoted from its man page; the two
 enrolment labels are the shape the parser was written against, which is why it matches a
 substring of each label and why a case drives a reworded one. The fixture values are
-obvious fixtures — a `99.9` no release carries, an `example.com` realm — so that a report
+obvious fixtures — an `example.com` realm, a `com.example` extension — so that a report
 built by echoing a probe's raw output back can be told apart from one built by reading
 it.
 
@@ -122,9 +122,10 @@ attempted.
 **Until the vault here is converted to `age`, the machine also needs `ansible-vault`**, and
 the two systems differ in how they get it:
 
-- **On a Mac** there is nothing to do first. If the tool is missing, the decrypt step
-  installs Ansible with Homebrew, so the machine ends up with the whole of Ansible as well
-  as `age`.
+- **On a Mac** there is usually nothing to do first. If the tool is missing, the decrypt
+  step installs Ansible with Homebrew, so the machine ends up with the whole of Ansible as
+  well as `age`. The exception is a Mac that already has `age` but no Homebrew on `PATH`:
+  nothing there installs Ansible, so the decrypt step stops and asks for it.
 - **On Ubuntu, install Ansible first.** Nothing here installs it there, unless Homebrew is
   already on the machine. Without it the run stops before it installs or writes anything,
   and names the missing tool.
@@ -163,7 +164,7 @@ Before anything is installed, it reports seven facts about the machine as found:
 
 | | |
 |---|---|
-| OS | the version the machine states |
+| OS | the macOS version if the machine states a plain one, or Ubuntu's `PRETTY_NAME` |
 | enrolment | `detected`, `none detected` or `not determined` |
 | zero-touch provisioning | the same three |
 | disk encryption | `on`, `off` or `not determined` |
@@ -171,14 +172,16 @@ Before anything is installed, it reports seven facts about the machine as found:
 | `git` | `present` or `absent` |
 | `age` | the same, as found before this run installs it |
 
-`not determined` is not a synonym for `none detected`. A probe that is missing, exits
-non-zero or has no line for the question has told the run nothing, and reporting `none`
-there would be a claim it is in no position to make.
+`not determined` is not a synonym for `none detected`. A probe that is missing or has no
+line for the question has told the run nothing, and reporting `none` there would be a
+claim it is in no position to make. When a probe exits non-zero, what it found still
+counts, but a "no", an "off" or an empty list from it is `not determined`.
 
 Every probe is a bare command name — `profiles`, `fdesetup`, `systemextensionsctl` and
 `sw_vers` on macOS, `realm` and `lsblk` on Ubuntu — so it resolves through `PATH`, which
-is the thing a test can replace. Their values are re-stated and never echoed, so no
-probe's own output reaches what you read. On Ubuntu, zero-touch provisioning and
+is the thing a test can replace. Their answers are re-stated in this script's own words.
+The one exception is the macOS version, which is printed only when it is nothing but a
+version number. On Ubuntu, zero-touch provisioning and
 endpoint agents read `not determined`: there is no registry there answering either
 question, and the alternative is a list of product names to keep up to date that answers
 "no" for everything not on it.
@@ -200,9 +203,10 @@ refused rather than ignored, so it cannot be kept in a runbook as a standing yes
 
 Exit codes: `0` the declaration is satisfied, `1` the command line or this clone is
 incomplete, `2` no terminal, `3` an unsupported system, `4` `age` could not be
-installed, `5` the vault was not opened, `6` the declaration was refused. A `5` covers
-both a vault whose tool is missing with nothing here to install it, where nothing was
-installed or written, and a decrypt step that ran and failed.
+installed, `5` the vault was not opened, `6` the declaration was refused. A `5` covers a
+vault in no known format and one whose tool is missing with nothing here to install it,
+where nothing was installed or written, and also a decrypt step that ran and failed. A
+clone with no vault in it is a `1`, and that too is found before anything is installed.
 
 | | |
 |---|---|

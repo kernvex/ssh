@@ -79,6 +79,13 @@
 # offer — reads a file being there as the key being there. So a failed age decrypt has
 # its output removed.
 #
+# THE KEY IS CREATED 0600, NOT SET TO IT AFTERWARDS. `ansible-vault` does that itself.
+# `age` leaves the mode to the umask, which is normally 0644, and a run killed before the
+# caller's chmod would leave a key the whole machine can read. So `age` runs under a
+# umask of 077, in a subshell because this file is sourced and the caller's own umask is
+# not ours to change. An output that is already there keeps its mode, so a caller that
+# means to replace one removes it first.
+#
 # Exit codes, which callers branch on:
 #
 #   0   decrypted
@@ -165,7 +172,7 @@ vault_decrypt() {
         echo "       terminal. Nothing was decrypted." >&2
         return 4
       fi
-      if age --decrypt --output "$out" "$file"; then
+      if ( umask 077; age --decrypt --output "$out" "$file" ); then
         return 0
       fi
       # age can leave authenticated partial output behind; ansible-vault cannot. A
