@@ -91,7 +91,7 @@ fi
 # a machine with no ansible installed a 200 MB dependency it would never call. Only
 # the detected format's tool is required.
 #
-# ansible is auto-installed because that is the format every existing vault is in and
+# ansible is auto-installed because a vault in the older format still has to open, and
 # the brew path is the one already in use here. `age` is NOT auto-installed: putting
 # it on the machine belongs to init.sh, which runs before this script, and a second
 # installer competing for the same job is how two of them end up disagreeing. So a

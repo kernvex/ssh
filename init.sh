@@ -481,8 +481,8 @@ key_path() { printf '%s\n' "${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519
 # not install Ansible itself, but decrypt_ssh_vault.sh does, with Homebrew, wherever it
 # finds one. On a Mac without `age` ensure_brew puts Homebrew there first, so a Mac with
 # nothing on it ends with the key restored and a refusal would stop a run that works.
-# What it costs is the whole of Ansible installed for one call, until the vault is
-# converted. On Ubuntu `age` comes from apt-get and nothing here installs a Homebrew.
+# What it costs is the whole of Ansible installed for one call, and only for a vault in
+# the older format. On Ubuntu `age` comes from apt-get and nothing here installs a Homebrew.
 #
 # A Mac with `age` and no Homebrew on PATH is let through as well, and is not changed
 # either: there is no `age` to install, and the decrypt script refuses by name.
