@@ -122,9 +122,10 @@ attempted.
 **Until the vault here is converted to `age`, the machine also needs `ansible-vault`**, and
 the two systems differ in how they get it:
 
-- **On a Mac** there is nothing to do first. If the tool is missing, the decrypt step
-  installs Ansible with Homebrew, so the machine ends up with the whole of Ansible as well
-  as `age`.
+- **On a Mac** there is usually nothing to do first. If the tool is missing, the decrypt
+  step installs Ansible with Homebrew, so the machine ends up with the whole of Ansible as
+  well as `age`. The exception is a Mac that already has `age` but no Homebrew on `PATH`:
+  nothing there installs Ansible, so the decrypt step stops and asks for it.
 - **On Ubuntu, install Ansible first.** Nothing here installs it there, unless Homebrew is
   already on the machine. Without it the run stops before it installs or writes anything,
   and names the missing tool.
