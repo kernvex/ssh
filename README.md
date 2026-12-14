@@ -101,7 +101,7 @@ them: `profiles`, `fdesetup` and the rest read this machine's own state, so the 
 never runs one. `fdesetup status`'s two answers are quoted from its man page; the two
 enrolment labels are the shape the parser was written against, which is why it matches a
 substring of each label and why a case drives a reworded one. The fixture values are
-obvious fixtures — a `99.9` no release carries, an `example.com` realm — so that a report
+obvious fixtures — an `example.com` realm, a `com.example` extension — so that a report
 built by echoing a probe's raw output back can be told apart from one built by reading
 it.
 
@@ -163,7 +163,7 @@ Before anything is installed, it reports seven facts about the machine as found:
 
 | | |
 |---|---|
-| OS | the version the machine states |
+| OS | the macOS version if the machine states a plain one, or Ubuntu's `PRETTY_NAME` |
 | enrolment | `detected`, `none detected` or `not determined` |
 | zero-touch provisioning | the same three |
 | disk encryption | `on`, `off` or `not determined` |
@@ -177,8 +177,9 @@ there would be a claim it is in no position to make.
 
 Every probe is a bare command name — `profiles`, `fdesetup`, `systemextensionsctl` and
 `sw_vers` on macOS, `realm` and `lsblk` on Ubuntu — so it resolves through `PATH`, which
-is the thing a test can replace. Their values are re-stated and never echoed, so no
-probe's own output reaches what you read. On Ubuntu, zero-touch provisioning and
+is the thing a test can replace. Their answers are re-stated in this script's own words.
+The one exception is the macOS version, which is printed only when it is nothing but a
+version number. On Ubuntu, zero-touch provisioning and
 endpoint agents read `not determined`: there is no registry there answering either
 question, and the alternative is a list of product names to keep up to date that answers
 "no" for everything not on it.

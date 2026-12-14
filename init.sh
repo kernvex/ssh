@@ -80,8 +80,8 @@
 
 set -euo pipefail
 
-# The two systems this supports, written once. The refusal and the installer read the
-# same string, so the message cannot promise a system the installer has no branch for.
+# The two systems this supports, as every refusal names them. The usage text below is
+# quoted and spells them out again, so a change here is a change there too.
 SUPPORTED_SYSTEMS="macOS, and Ubuntu LTS"
 
 log()  { printf '%s\n' "init: $*"; }
@@ -237,20 +237,23 @@ detect_platform() {
 # `none` there would be a claim this run is in no position to make. What reads that
 # distinction is recon_gate.
 #
-# EVERY PROBE'S STATUS IS CAPTURED AND NONE IS PROPAGATED. These tools exit non-zero
-# for reasons of their own — no such subcommand, nothing to report, a privilege the run
-# does not have — and under `set -e` one of those would end a procedure that has not
-# started. The same rule as the decryptor's: a delegate's status is read here and never
-# returned from here.
+# EVERY PROBE'S STATUS IS READ AND NONE IS PROPAGATED. These tools exit non-zero for
+# reasons of their own — no such subcommand, a service that is not running, a privilege
+# the run does not have — and under `set -e` one of those would end a procedure that has
+# not started. The status is what separates a probe that failed from one that had nothing
+# to list: both can print nothing, and only the second is a `none detected`. So what a
+# probe printed is looked at only when it exited 0.
 #
 # EACH PROBE IS CALLED BY BARE NAME. Not one of them is reached by absolute path, and
 # that is deliberate rather than incidental: a bare name resolves through PATH, which is
 # what a test can replace, and an absolute path is the one thing it cannot fence off.
 # The two absolute paths this file does read keep their own seams (see usage).
 #
-# THE VALUES ARE RE-STATED, NEVER ECHOED. No probe's raw output reaches anything a
-# person sees, so what is printed is this script's own vocabulary and cannot grow a line
-# because a tool on some machine was more talkative than the one it was written against.
+# THE VALUES ARE RE-STATED. What is printed is this script's own vocabulary, so it cannot
+# grow a line because a tool on some machine was more talkative than the one it was
+# written against. The OS is the one fact that repeats what it read, and what it repeats
+# is bounded: a macOS version only when the whole answer is a plain version number, and
+# on Ubuntu the single PRETTY_NAME line of the os-release file.
 RECON_OS=""
 RECON_ENROLMENT=""
 RECON_ZEROTOUCH=""
@@ -284,23 +287,25 @@ recon_yes_no() { # <text> <label substring>
 recon_macos() {
   local v st fv sx
 
-  if command -v sw_vers >/dev/null 2>&1; then
-    v="$(sw_vers -productVersion 2>/dev/null || true)"
-    if [ -n "$v" ]; then RECON_OS="macOS $v"; else RECON_OS="macOS"; fi
-  else
-    RECON_OS="macOS"
+  # Digits with single dots between them, or no version at all. The first pattern also
+  # catches a second line, since a newline is neither.
+  RECON_OS="macOS"
+  if command -v sw_vers >/dev/null 2>&1 && v="$(sw_vers -productVersion 2>/dev/null)"; then
+    case "$v" in
+      ''|*[!0-9.]*|.*|*.|*..*) : ;;
+      *) RECON_OS="macOS $v" ;;
+    esac
   fi
 
   # One call answers both enrolment questions: `profiles status -type enrollment`
   # reports the enrolment itself and whether it arrived through the zero-touch path.
-  if command -v profiles >/dev/null 2>&1; then
-    st="$(profiles status -type enrollment 2>/dev/null || true)"
+  if command -v profiles >/dev/null 2>&1 &&
+     st="$(profiles status -type enrollment 2>/dev/null)"; then
     RECON_ENROLMENT="$(recon_yes_no "$st" 'MDM')"
     RECON_ZEROTOUCH="$(recon_yes_no "$st" 'DEP')"
   fi
 
-  if command -v fdesetup >/dev/null 2>&1; then
-    fv="$(fdesetup status 2>/dev/null || true)"
+  if command -v fdesetup >/dev/null 2>&1 && fv="$(fdesetup status 2>/dev/null)"; then
     case "$fv" in
       *"FileVault is On"*)  RECON_DISK="on" ;;
       *"FileVault is Off"*) RECON_DISK="off" ;;
@@ -312,8 +317,8 @@ recon_macos() {
   # these here" is answered by the category's own name appearing in the registry. A
   # list of names to match would be a list to keep up to date, and would answer `no`
   # for everything not on it.
-  if command -v systemextensionsctl >/dev/null 2>&1; then
-    sx="$(systemextensionsctl list 2>/dev/null || true)"
+  if command -v systemextensionsctl >/dev/null 2>&1 &&
+     sx="$(systemextensionsctl list 2>/dev/null)"; then
     case "$sx" in
       *endpoint_security*) RECON_AGENTS="detected" ;;
       *)                   RECON_AGENTS="none detected" ;;
@@ -331,13 +336,12 @@ recon_ubuntu() {
     [ -n "$pretty" ] && RECON_OS="$pretty"
   fi
 
-  if command -v realm >/dev/null 2>&1; then
-    rl="$(realm list 2>/dev/null || true)"
+  if command -v realm >/dev/null 2>&1 && rl="$(realm list 2>/dev/null)"; then
     if [ -n "$rl" ]; then RECON_ENROLMENT="detected"; else RECON_ENROLMENT="none detected"; fi
   fi
 
-  if command -v lsblk >/dev/null 2>&1; then
-    types="$(lsblk --noheadings --output TYPE 2>/dev/null || true)"
+  if command -v lsblk >/dev/null 2>&1 &&
+     types="$(lsblk --noheadings --output TYPE 2>/dev/null)"; then
     case "$types" in
       *crypt*) RECON_DISK="on" ;;
       *)       RECON_DISK="off" ;;

@@ -282,7 +282,8 @@ U
 # THE FIXTURE VALUES ARE OBVIOUS FIXTURES — a 99.9 that no release carries, an
 # example.com realm, an extension under com.example — so that a report built by echoing
 # a probe's raw output back can be told apart from a report built by reading it. The
-# cases assert the sentinels never appear.
+# cases assert that the realm and the extension never appear. The 99.9 does: a plain
+# version number is the one thing a probe says that is printed as it came.
 FIXTURE_EXTENSION="com.example.fixture-probe"
 FIXTURE_REALM="fixture.example.com"
 
@@ -328,14 +329,13 @@ P
   return 0
 }
 
-# A probe that answers nothing and then fails, which is every reason one of these tools
-# exits non-zero: no such subcommand, nothing to report, a privilege the run has not got.
-probe_fails() { # <dir> <tool>
+# A probe that fails, which is every reason one of these tools exits non-zero: no such
+# subcommand, a service that is not running, a privilege the run has not got. With no
+# third argument it prints nothing, which is the failure that looks like "none".
+probe_fails() { # <dir> <tool> [what it prints first]
   mk_stubs "$1" "$2"
-  cat >> "$1/$2" <<E
-printf 'this is not an answer to anything\n'
-exit 1
-E
+  [ -z "${3:-}" ] || printf '%s\n' "printf '%s\\n' '$3'" >> "$1/$2"
+  printf '%s\n' 'exit 1' >> "$1/$2"
   return 0
 }
 
@@ -831,7 +831,7 @@ reset_spawn; SP_STUBS="$(fresh "$NO_AGE" probe-fails)"; SP_STAGE="$(stage probe-
 SP_HOME="$T/home-probe-fails"; mkdir -p "$SP_HOME"
 uname_stub  "$SP_STUBS" Darwin
 mac_probes  "$SP_STUBS" No No On no
-probe_fails "$SP_STUBS" profiles
+probe_fails "$SP_STUBS" profiles 'this is not an answer to anything'
 out="$(spawn)"
 is  "the probe's status does not end the run" "0" "$(rc)"
 has "and the fact it could not answer says so" "$out" "enrolment: not determined"
@@ -839,6 +839,55 @@ has "and the fact it could not answer says so" "$out" "enrolment: not determined
 # not a recon that gave up.
 has "while the others are still read"          "$out" "disk encryption: on"
 is  "and the key is restored"                  "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+# EVERY PROBE, FAILING IN SILENCE. The empty output of a probe that failed is not the
+# empty output of one with nothing to list, and only the exit status tells them apart.
+# The other half is pinned by the two reports above, whose machines have no extension and
+# no realm and say \`none detected\`.
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-fail-mac)"; SP_STAGE="$(stage probes-fail-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+for p in profiles fdesetup systemextensionsctl; do probe_fails "$SP_STUBS" "$p"; done
+probe_fails "$SP_STUBS" sw_vers 99.9
+out="$(spawn)"
+is    "with every macOS probe failing the run proceeds" "0" "$(rc)"
+has   "enrolment is unanswered"         "$out" "enrolment: not determined"
+has   "and zero-touch"                  "$out" "zero-touch: not determined"
+has   "and disk encryption"             "$out" "disk encryption: not determined"
+has   "and endpoint agents"             "$out" "endpoint agents: not determined"
+hasnt "and no version is reported"      "$out" "99.9"
+
+# What a probe printed before it failed is not an answer either.
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-half-mac)"; SP_STAGE="$(stage probes-half-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" profiles 'MDM enrollment: No'
+probe_fails "$SP_STUBS" fdesetup 'FileVault is Off.'
+out="$(spawn)"
+has   "an answer before the failure is not read: enrolment" "$out" "enrolment: not determined"
+has   "nor disk encryption"             "$out" "disk encryption: not determined"
+
+reset_spawn; SP_STUBS="$(fresh "$BIN" probes-fail-linux)"; SP_STAGE="$(stage probes-fail-linux)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"
+uname_stub "$SP_STUBS" Linux
+for p in realm lsblk; do probe_fails "$SP_STUBS" "$p"; done
+out="$(spawn)"
+is    "with both Ubuntu probes failing the run proceeds" "0" "$(rc)"
+has   "enrolment is unanswered"         "$out" "enrolment: not determined"
+has   "and disk encryption"             "$out" "disk encryption: not determined"
+
+echo "== the macOS version is printed only when it is a plain version number =="
+VSTAGE="$(stage version)"; VBIN="$T/bin-version"; mkdir -p "$VBIN"
+version_line() { # <what sw_vers prints, as a printf format>
+  reset_spawn; SP_STUBS="$VBIN"; SP_STAGE="$VSTAGE"
+  mk_stubs "$VBIN" sw_vers
+  printf '%s\n' "printf '$1'" >> "$VBIN/sw_vers"
+  SP_SOURCE='recon_probe macos; printf "OS=[%s]\n" "$RECON_OS"'
+  spawn
+}
+has "a version is printed"                 "$(version_line '99.9.1\n')"             "OS=[macOS 99.9.1]"
+has "a second line drops the whole answer" "$(version_line '99.9\nFIXTURE-NOISE\n')" "OS=[macOS]"
+has "even when it is a number too"         "$(version_line '99.9\n88.8\n')"         "OS=[macOS]"
+has "and so do words"                      "$(version_line 'Version 99.9\n')"        "OS=[macOS]"
+has "and dots with no number between them" "$(version_line '99..9\n')"              "OS=[macOS]"
 
 echo "== the enrolment lines are found by a substring of their labels =="
 # Not by the whole label. `MDM` and `DEP` each appear in one of those two lines and in
