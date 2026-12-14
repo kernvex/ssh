@@ -680,15 +680,21 @@ is "a staged vault is the fixture and not the real one" "$PLAIN" \
 # consequence is that dropping the closed stdin at the delegate's call site would not
 # hang either — which is why that call site is pinned by the stand-in decryptor further
 # down rather than by this.
+#
+# THE SLEEP IS REACHED THROUGH THIS RUN'S OWN TEMP ROOT, because `pgrep -f` searches the
+# whole machine. Matching a plain `/bin/sleep 60` also found the one belonging to a second
+# copy of this suite running at the same time, and failed a run that had cleaned up. The
+# link keeps the name `sleep`, which a multi-call binary picks its behaviour by.
+WATCHDOG_SLEEP="$T/watchdog/sleep"; mkdir -p "$T/watchdog"; ln -s /bin/sleep "$WATCHDOG_SLEEP"
 reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage watchdog)"
-SP_SOURCE='/bin/sleep 60; echo SHOULD-NEVER-GET-HERE'
+SP_SOURCE="$WATCHDOG_SLEEP 60; echo SHOULD-NEVER-GET-HERE"
 out="$(spawn)"
 is    "a spawn that does not finish is killed"  "124" "$(rc)"
 has   "and says so"                             "$out" "WATCHDOG"
 hasnt "rather than reaching its next line"      "$out" "SHOULD-NEVER-GET-HERE"
 # The grandchild, not the subshell. `script` and what it started are two generations
 # below the process the watchdog holds a pid for.
-is    "and nothing it started is left running"  "" "$(pgrep -f '/bin/sleep 60' 2>/dev/null)"
+is    "and nothing it started is left running"  "" "$(pgrep -f "$WATCHDOG_SLEEP 60" 2>/dev/null)"
 
 echo "== a run with no terminal refuses, and leaves nothing behind =="
 # The reason the gate exists: both decryptors read their passphrase from the terminal
