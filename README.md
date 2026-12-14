@@ -125,6 +125,16 @@ puts `age` on the machine if `age` is not already there, and restores the key.
 Supported: **macOS**, and **Ubuntu LTS** — anything else is refused by name rather than
 attempted.
 
+**Until the vault here is converted to `age`, the machine also needs `ansible-vault`**, and
+the two systems differ in how they get it:
+
+- **On a Mac** there is nothing to do first. If the tool is missing, the decrypt step
+  installs Ansible with Homebrew, so the machine ends up with the whole of Ansible as well
+  as `age`.
+- **On Ubuntu, install Ansible first.** Nothing here installs it there, unless Homebrew is
+  already on the machine. Without it the run stops before it installs or writes anything,
+  and names the missing tool.
+
 Four things about it are worth knowing before you run it:
 
 - **Which kind of machine this is, is declared.** `--machine managed` or
@@ -196,7 +206,9 @@ refused rather than ignored, so it cannot be kept in a runbook as a standing yes
 
 Exit codes: `0` the declaration is satisfied, `1` the command line or this clone is
 incomplete, `2` no terminal, `3` an unsupported system, `4` `age` could not be
-installed, `5` the vault was not opened, `6` the declaration was refused.
+installed, `5` the vault was not opened, `6` the declaration was refused. A `5` covers
+both a vault whose tool is missing with nothing here to install it, where nothing was
+installed or written, and a decrypt step that ran and failed.
 
 | | |
 |---|---|
