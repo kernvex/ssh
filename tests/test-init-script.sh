@@ -125,14 +125,21 @@ G
 # `brew install age` and `apt-get install age` make `age` appear, in the only place a
 # stub can put it: beside themselves, which is on the fenced PATH. Without that, every
 # install case would end at init.sh's post-install check and the two outcomes
-# "installed it" and "could not install it" would be indistinguishable.
+# "installed it" and "could not install it" would be indistinguishable. `brew install
+# ansible` makes `ansible-vault` appear in the same way, and only that: a formula that
+# put both tools down would let a run that installed the wrong one pass.
 installer_bodies() { # <dir>
   [ -f "$1/brew" ] && cat >> "$1/brew" <<'B'
-if [ "${1:-}" = install ]; then
-  d="$(cd -P "$(dirname "$0")" && pwd)"
-  cp "$d/.age-template" "$d/age" 2>/dev/null && chmod +x "$d/age"
+d="$(cd -P "$(dirname "$0")" && pwd)"
+tool=""
+case "${1:-} ${2:-}" in
+  'install age')     tool=age ;;
+  'install ansible') tool=ansible-vault ;;
+esac
+if [ -n "$tool" ]; then
+  cp "$d/.$tool-template" "$d/$tool" 2>/dev/null && chmod +x "$d/$tool"
 fi
-if [ "${1:-}" = shellenv ]; then printf 'export PATH="%s"\n' "$PATH"; fi
+if [ "${1:-}" = shellenv ]; then printf 'export PATH="%s:%s"\n' "$d" "$PATH"; fi
 B
   [ -f "$1/apt-get" ] && cat >> "$1/apt-get" <<'P'
 if [ "${1:-}" = install ]; then
@@ -154,6 +161,7 @@ mk_stubs "$BIN" ansible-vault age brew apt-get sudo curl ssh-keygen ssh-keyscan 
 decryptor_bodies "$BIN"
 installer_bodies "$BIN"
 cp "$BIN/age" "$BIN/.age-template"
+cp "$BIN/ansible-vault" "$BIN/.ansible-vault-template"
 
 # A machine with no `age` on it. Everything else is present, including brew and
 # apt-get, so "it installed age" is never confused with "it could not reach brew".
@@ -168,6 +176,41 @@ cp "$BIN/.age-template" "$NO_AGE/.age-template"
 NO_BREW="$T/bin-no-brew"
 mk_stubs "$NO_BREW" ansible-vault sudo curl ssh-keygen ssh-keyscan ssh uname
 decryptor_bodies "$NO_BREW"
+
+# A machine with `age` and no `ansible-vault`, and one with neither. The machines above
+# all have both decryptors once `age` is installed, so none of them can say what happens
+# to a vault whose own tool is the one that is missing. `apt-get` is here and Homebrew is
+# not, which is Ubuntu as it comes: `age` can be installed on it and Ansible is not
+# something any script here would install.
+AGE_ONLY="$T/bin-age-only"
+mk_stubs "$AGE_ONLY" age apt-get sudo curl ssh-keygen ssh-keyscan ssh
+decryptor_bodies "$AGE_ONLY"
+installer_bodies "$AGE_ONLY"
+cp "$BIN/.age-template" "$AGE_ONLY/.age-template"
+
+NO_TOOLS="$T/bin-no-tools"
+mk_stubs "$NO_TOOLS" apt-get sudo curl ssh-keygen ssh-keyscan ssh
+installer_bodies "$NO_TOOLS"
+cp "$BIN/.age-template" "$NO_TOOLS/.age-template"
+
+# Homebrew, as a directory that can be put on a machine: a `brew` that installs either
+# decryptor beside itself.
+add_brew() { # <dir>
+  mk_stubs "$1" brew
+  installer_bodies "$1"
+  cp "$BIN/.age-template" "$BIN/.ansible-vault-template" "$1/"
+}
+
+# A `curl` whose download WORKS. The other `curl` stubs print nothing, so the Homebrew
+# installer they hand over is an empty script and every run ends with Homebrew missing.
+# This one prints an installer that puts the stub Homebrew at the prefix, which is what
+# lets a run go on past that point. It writes under the temp root and nowhere else.
+curl_installs_brew() { # <dir> <prefix>
+  local src="$T/homebrew-download"
+  [ -d "$src" ] || add_brew "$src"
+  mk_stubs "$1" curl
+  printf '%s\n' "printf '%s\\n' 'mkdir -p $2/bin && cp -R $src/. $2/bin/'" >> "$1/curl"
+}
 
 # A PRIVATE COPY OF A MACHINE, for any case where the run can change it. The install
 # stubs put `age` into the directory they live in, so a shared one-sided machine stops
@@ -595,6 +638,17 @@ is "it does have brew"               "$NO_AGE/brew" \
    "$(PATH="$NO_AGE:$FENCE" /bin/bash -c 'command -v brew' 2>/dev/null)"
 is "the bare machine has no age"     "" "$(PATH="$NO_BREW:$FENCE" /bin/bash -c 'command -v age'  2>/dev/null)"
 is "nor any brew"                    "" "$(PATH="$NO_BREW:$FENCE" /bin/bash -c 'command -v brew' 2>/dev/null)"
+
+is "the age-only machine has no ansible-vault" "" \
+   "$(PATH="$AGE_ONLY:$FENCE" /bin/bash -c 'command -v ansible-vault' 2>/dev/null)"
+is "and does have age"               "$AGE_ONLY/age" \
+   "$(PATH="$AGE_ONLY:$FENCE" /bin/bash -c 'command -v age' 2>/dev/null)"
+
+is "nor any brew"                    "" "$(PATH="$AGE_ONLY:$FENCE" /bin/bash -c 'command -v brew' 2>/dev/null)"
+for tool in age ansible-vault brew; do
+  is "the machine with neither has no $tool" "" \
+     "$(PATH="$NO_TOOLS:$FENCE" /bin/bash -c "command -v $tool" 2>/dev/null)"
+done
 
 reset_spawn; SP_STUBS="$BIN"; SP_STAGE="$(stage fence)"
 # The pty wrapper's own claim. Everything about the terminal gate rests on it.
@@ -1114,6 +1168,159 @@ spawn >/dev/null
 has   "an age vault goes to age, with the input last as age takes it" "$(probe)" \
       "CALL age --decrypt --output $SP_HOME/.ssh/kernvex_id_ed25519 $SP_STAGE/id_ed25519.vault"
 hasnt "and not to ansible-vault"                     "$(probe)" "CALL ansible-vault"
+
+echo "== on Ubuntu a vault whose tool is missing is refused before anything is installed =="
+# `apt-get` gets `age` and nothing here gets Ansible without a Homebrew, so a vault in the
+# older format cannot be opened by anything the run is about to do.
+#
+# THE EXIT CODE, THE TOOL'S NAME AND THE ABSENT KEY PIN NOTHING ON THEIR OWN. A run that
+# went ahead fails at the decrypt script with the same 5, that script says
+# `ansible-vault` too, and no key is written either way. What tells the two apart is the
+# phrase only this refusal prints and, on a machine with no `age`, the empty call log.
+reset_spawn; SP_STUBS="$(fresh "$AGE_ONLY" unopenable)"; SP_STAGE="$(stage unopenable ansible)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-unopenable"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "with \`age\` there it refuses"       "5" "$(rc)"
+has    "naming the tool that is missing"     "$out" "this vault needs \`ansible-vault\`"
+has    "and saying the machine is as it was" "$out" "Nothing has been installed and nothing written."
+is     "and nothing at all was called"       "" "$(probe)"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# With neither tool. Installing `age` first is what this must not do: it is the one thing
+# the run could install, and it would not open this vault.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" neither)"; SP_STAGE="$(stage neither ansible)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-neither"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "with neither tool it refuses"        "5" "$(rc)"
+has    "naming the one this vault needs"     "$out" "this vault needs \`ansible-vault\`"
+is     "and \`age\` is not installed first"  "" "$(probe)"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== a Mac with no decryptor and no Homebrew goes all the way to the key =="
+# THE MACHINE THIS SCRIPT EXISTS FOR, with the vault in the older format. Nothing it needs
+# is there when the run starts, and all of it can be got: this script installs Homebrew
+# and `age`, and the decrypt script installs Ansible with the Homebrew it now finds. A
+# check that refused over the missing tool here would refuse a run that works.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" new-mac)"; SP_STAGE="$(stage new-mac ansible)"; SP_ARGS="$UNMANAGED"
+SP_PREFIX="$T/new-mac-prefix"; SP_HOME="$T/home-new-mac"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+curl_installs_brew "$SP_STUBS" "$SP_PREFIX"
+absent "there is no Homebrew at the start"   "$SP_PREFIX/bin/brew"
+out="$(spawn)"
+is    "the run succeeds"                     "0" "$(rc)"
+is    "having installed Homebrew, then \`age\`, then Ansible" \
+      "CALL curl Homebrew/install
+CALL brew install age
+CALL brew install ansible" \
+      "$(probe | sed -n 's|^CALL curl .*/Homebrew/install/.*|CALL curl Homebrew/install|p;/^CALL brew install/p')"
+has   "the vault goes to \`ansible-vault\`"  "$(probe)" "CALL ansible-vault decrypt $SP_STAGE/id_ed25519.vault"
+is    "and the key is restored"              "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== an Ubuntu that has Homebrew is not refused either =="
+# The refusal is about whether anything will install the tool and not about the name of
+# the system. The decrypt script uses a Homebrew wherever it finds one.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" ubuntu-brew)"; SP_STAGE="$(stage ubuntu-brew ansible)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-ubuntu-brew"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+add_brew "$SP_STUBS"
+out="$(spawn)"
+is    "the run succeeds"                     "0" "$(rc)"
+has   "\`age\` comes from apt-get"           "$(probe)" "CALL apt-get install -y age"
+has   "and Ansible from Homebrew"            "$(probe)" "CALL brew install ansible"
+is    "and the key is restored"              "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== an age vault on an Ubuntu with neither tool proceeds =="
+# The same machine as the refusal, with the other vault. A check that refused whenever the
+# vault's tool was missing would refuse here, over the one tool the run is about to
+# install.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" neither-age)"; SP_STAGE="$(stage neither-age age)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-neither-age"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is    "it succeeds"              "0" "$(rc)"
+has   "\`age\` is installed"     "$(probe)" "CALL apt-get install -y age"
+is    "and the key is restored"  "$PLAIN" "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519" 2>/dev/null)"
+
+echo "== a vault that cannot be opened does not matter when the key is already there =="
+# The vault is not going to be opened, so the tool it would have needed is not missing
+# from anything. A refusal here would turn a safe re-run into a failed one.
+reset_spawn; SP_STUBS="$(fresh "$AGE_ONLY" unopenable-already)"; SP_STAGE="$(stage unopenable-already ansible)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-unopenable-already"; mkdir -p "$SP_HOME/.ssh"
+printf '%s\n' "ALREADY-THERE: a key this run must not touch" > "$SP_HOME/.ssh/kernvex_id_ed25519"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is    "the run succeeds"              "0" "$(rc)"
+is    "the key is untouched"          "ALREADY-THERE: a key this run must not touch" \
+      "$(cat "$SP_HOME/.ssh/kernvex_id_ed25519")"
+has   "and it says the key was already there" "$out" "the key is already at"
+is    "and nothing at all was called" "" "$(probe)"
+
+echo "== a vault that cannot be opened adds nothing to a managed verdict =="
+# Nothing is restored on this declaration, so what the vault needs is not a question the
+# run has. The whole output is compared, because a check that had moved above the verdict
+# would print a line of its own.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" unopenable-managed)"; SP_STAGE="$(stage unopenable-managed ansible)"
+SP_ARGS="--machine managed"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-unopenable-managed"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "it succeeds"                         "0" "$(rc)"
+is     "with the verdict and no other line"  \
+       "init: declared managed: the declaration stands.
+init: Nothing was installed here and no key was restored." \
+       "$(printf '%s\n' "$out" | sed 's/^.*init: /init: /')"
+is     "and nothing at all was called"       "" "$(probe)"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+echo "== the terminal is still asked about first =="
+# The no-terminal case near the top of this file has `ansible-vault`, so it would pass
+# with the vault read before the terminal. Here both refusals apply, and only the order
+# decides which one is given.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" unopenable-notty)"; SP_STAGE="$(stage unopenable-notty ansible)"; SP_TTY=0; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-unopenable-notty"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "it refuses for the terminal"         "2" "$(rc)"
+hasnt  "and says nothing about the vault's tool" "$out" "ansible-vault"
+is     "and nothing at all was called"       "" "$(probe)"
+
+echo "== which format the vault is in is the shared helper's answer =="
+# A STAND-IN HELPER THAT DISAGREES WITH THE FILE. The fixture's first line is an age
+# header and the helper beside the script calls it ansible-vault, so a run that matched
+# the header for itself would install `age` and carry on. No real vault can show this,
+# because on every real vault the two answers are the same one.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" helper-says)"; SP_STAGE="$(stage helper-says age)"; SP_ARGS="$UNMANAGED"
+printf '%s\n' "vault_format() { printf 'ansible-vault\\n'; }" > "$SP_STAGE/vault-open.sh"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-helper-says"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "the helper's answer is the one acted on" "5" "$(rc)"
+has    "for the tool it named"               "$out" "this vault needs \`ansible-vault\`"
+is     "and nothing at all was called"       "" "$(probe)"
+
+echo "== what the early check cannot answer is left to the decrypt script, and said once =="
+# A clone with no helper in it, and a vault in no format at all. The decrypt script
+# already refuses both by name, so the check says nothing about either of them.
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" no-helper)"; SP_STAGE="$(stage no-helper)"; SP_ARGS="$UNMANAGED"
+rm -f "$SP_STAGE/vault-open.sh"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-no-helper"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "with no helper it refuses"           "5" "$(rc)"
+has    "saying what is missing"              "$out" "vault-open.sh is missing from beside this script"
+hasnt  "and not through the shell's own error" "$out" "No such file"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+reset_spawn; SP_STUBS="$(fresh "$NO_TOOLS" garbage-ubuntu)"; SP_STAGE="$(stage garbage-ubuntu garbage)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-garbage-ubuntu"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+out="$(spawn)"
+is     "with no format it refuses"           "5" "$(rc)"
+is     "with the helper's reason given once" "1" \
+       "$(printf '%s\n' "$out" | grep -c 'is in no format this knows')"
+absent "and no key was written"              "$SP_HOME/.ssh/kernvex_id_ed25519"
 
 echo "== a key that is already there is left alone =="
 # A second run finishing with the key it already had is the right outcome. Replacing a
