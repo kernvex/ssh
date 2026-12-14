@@ -233,17 +233,20 @@ detect_platform() {
 # an endpoint agent is registered, and whether `git` and `age` are here.
 #
 # A FACT IS `detected`, `none detected` OR `not determined`, and the third is not a
-# synonym for the second. A probe that is not on the machine, one that fails, and one
-# whose output has no line for the question all leave the fact unanswered, and saying
-# `none` there would be a claim this run is in no position to make. What reads that
-# distinction is recon_gate.
+# synonym for the second. A probe that is not on the machine, one that fails without
+# naming a finding, and one whose output has no line for the question all leave the fact
+# unanswered, and saying `none` there would be a claim this run is in no position to
+# make. What reads that distinction is recon_gate.
 #
 # EVERY PROBE'S STATUS IS READ AND NONE IS PROPAGATED. These tools exit non-zero for
 # reasons of their own — no such subcommand, a service that is not running, a privilege
 # the run does not have — and under `set -e` one of those would end a procedure that has
-# not started. The status is what separates a probe that failed from one that had nothing
-# to list: both can print nothing, and only the second is a `none detected`. So what a
-# probe printed is looked at only when it exited 0.
+# not started.
+#
+# A FINDING COUNTS WHATEVER THE STATUS, AND ITS ABSENCE NEEDS AN EXIT 0. A probe that
+# names an enrolment and then fails has still named it, and dropping that would let
+# `unmanaged` through on a managed machine. A probe that failed with nothing to show has
+# not established that there is nothing. See recon_settle.
 #
 # EACH PROBE IS CALLED BY BARE NAME. Not one of them is reached by absolute path, and
 # that is deliberate rather than incidental: a bare name resolves through PATH, which is
@@ -285,8 +288,17 @@ recon_yes_no() { # <text> <label substring>
   esac
 }
 
+# A finding, settled against the exit status of the probe it was read from: a negative one
+# from a probe that failed is `not determined`, and everything else stands.
+recon_settle() { # <finding> <exit status>
+  if [ "$2" -ne 0 ]; then
+    case "$1" in 'none detected'|off) printf 'not determined'; return 0 ;; esac
+  fi
+  printf '%s' "$1"
+}
+
 recon_macos() {
-  local v st fv sx
+  local v st fv sx prc
 
   # Digits with single dots between them, or no version at all. The first pattern also
   # catches a second line, since a newline is neither.
@@ -300,16 +312,17 @@ recon_macos() {
 
   # One call answers both enrolment questions: `profiles status -type enrollment`
   # reports the enrolment itself and whether it arrived through the zero-touch path.
-  if command -v profiles >/dev/null 2>&1 &&
-     st="$(profiles status -type enrollment 2>/dev/null)"; then
-    RECON_ENROLMENT="$(recon_yes_no "$st" 'MDM')"
-    RECON_ZEROTOUCH="$(recon_yes_no "$st" 'DEP')"
+  if command -v profiles >/dev/null 2>&1; then
+    prc=0; st="$(profiles status -type enrollment 2>/dev/null)" || prc=$?
+    RECON_ENROLMENT="$(recon_settle "$(recon_yes_no "$st" 'MDM')" "$prc")"
+    RECON_ZEROTOUCH="$(recon_settle "$(recon_yes_no "$st" 'DEP')" "$prc")"
   fi
 
-  if command -v fdesetup >/dev/null 2>&1 && fv="$(fdesetup status 2>/dev/null)"; then
+  if command -v fdesetup >/dev/null 2>&1; then
+    prc=0; fv="$(fdesetup status 2>/dev/null)" || prc=$?
     case "$fv" in
       *"FileVault is On"*)  RECON_DISK="on" ;;
-      *"FileVault is Off"*) RECON_DISK="off" ;;
+      *"FileVault is Off"*) RECON_DISK="$(recon_settle off "$prc")" ;;
     esac
   fi
 
@@ -318,17 +331,17 @@ recon_macos() {
   # these here" is answered by the category's own name appearing in the registry. A
   # list of names to match would be a list to keep up to date, and would answer `no`
   # for everything not on it.
-  if command -v systemextensionsctl >/dev/null 2>&1 &&
-     sx="$(systemextensionsctl list 2>/dev/null)"; then
+  if command -v systemextensionsctl >/dev/null 2>&1; then
+    prc=0; sx="$(systemextensionsctl list 2>/dev/null)" || prc=$?
     case "$sx" in
       *endpoint_security*) RECON_AGENTS="detected" ;;
-      *)                   RECON_AGENTS="none detected" ;;
+      *)                   RECON_AGENTS="$(recon_settle 'none detected' "$prc")" ;;
     esac
   fi
 }
 
 recon_ubuntu() {
-  local rel pretty rl types
+  local rel pretty rl types prc
   rel="${MACHINE_INIT_OS_RELEASE:-/etc/os-release}"
 
   RECON_OS="Linux"
@@ -337,15 +350,17 @@ recon_ubuntu() {
     [ -n "$pretty" ] && RECON_OS="$pretty"
   fi
 
-  if command -v realm >/dev/null 2>&1 && rl="$(realm list 2>/dev/null)"; then
-    if [ -n "$rl" ]; then RECON_ENROLMENT="detected"; else RECON_ENROLMENT="none detected"; fi
+  if command -v realm >/dev/null 2>&1; then
+    prc=0; rl="$(realm list 2>/dev/null)" || prc=$?
+    if [ -n "$rl" ]; then RECON_ENROLMENT="detected"
+    else RECON_ENROLMENT="$(recon_settle 'none detected' "$prc")"; fi
   fi
 
-  if command -v lsblk >/dev/null 2>&1 &&
-     types="$(lsblk --noheadings --output TYPE 2>/dev/null)"; then
+  if command -v lsblk >/dev/null 2>&1; then
+    prc=0; types="$(lsblk --noheadings --output TYPE 2>/dev/null)" || prc=$?
     case "$types" in
       *crypt*) RECON_DISK="on" ;;
-      *)       RECON_DISK="off" ;;
+      *)       RECON_DISK="$(recon_settle off "$prc")" ;;
     esac
   fi
 
@@ -382,9 +397,9 @@ recon_probe() { # <platform>
 # stating the stricter of the two cost something, and the stricter one has to stay free.
 #
 # IT READS `detected` AND NOTHING ELSE. `not determined` is not a finding: a probe that
-# is missing, broken or silent has told this run nothing, and a refusal on nothing is a
-# refusal on every machine whose probe is absent — which is how a procedure acquires the
-# override flag this one does not have.
+# is missing, or that failed without naming one, has told this run nothing, and a refusal
+# on nothing is a refusal on every machine whose probe is absent — which is how a
+# procedure acquires the override flag this one does not have.
 #
 # ZERO-TOUCH PROVISIONING COUNTS AS ENROLMENT. It is an enrolment, reported on its own
 # line by the same command, and reading one of the two lines would mean the answer to

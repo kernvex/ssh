@@ -172,9 +172,10 @@ Before anything is installed, it reports seven facts about the machine as found:
 | `git` | `present` or `absent` |
 | `age` | the same, as found before this run installs it |
 
-`not determined` is not a synonym for `none detected`. A probe that is missing, exits
-non-zero or has no line for the question has told the run nothing, and reporting `none`
-there would be a claim it is in no position to make.
+`not determined` is not a synonym for `none detected`. A probe that is missing or has no
+line for the question has told the run nothing, and reporting `none` there would be a
+claim it is in no position to make. When a probe exits non-zero, what it found still
+counts, but a "no", an "off" or an empty list from it is `not determined`.
 
 Every probe is a bare command name — `profiles`, `fdesetup`, `systemextensionsctl` and
 `sw_vers` on macOS, `realm` and `lsblk` on Ubuntu — so it resolves through `PATH`, which

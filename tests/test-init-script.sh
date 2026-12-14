@@ -856,13 +856,13 @@ has   "and disk encryption"             "$out" "disk encryption: not determined"
 has   "and endpoint agents"             "$out" "endpoint agents: not determined"
 hasnt "and no version is reported"      "$out" "99.9"
 
-# What a probe printed before it failed is not an answer either.
+# A negative answer printed before the failure is not believed either.
 reset_spawn; SP_STUBS="$(fresh "$BIN" probes-half-mac)"; SP_STAGE="$(stage probes-half-mac)"; SP_ARGS="$UNMANAGED"
 uname_stub "$SP_STUBS" Darwin
 probe_fails "$SP_STUBS" profiles 'MDM enrollment: No'
 probe_fails "$SP_STUBS" fdesetup 'FileVault is Off.'
 out="$(spawn)"
-has   "an answer before the failure is not read: enrolment" "$out" "enrolment: not determined"
+has   "a No before the failure is not believed" "$out" "enrolment: not determined"
 has   "nor disk encryption"             "$out" "disk encryption: not determined"
 
 reset_spawn; SP_STUBS="$(fresh "$BIN" probes-fail-linux)"; SP_STAGE="$(stage probes-fail-linux)"; SP_ARGS="$UNMANAGED"
@@ -873,6 +873,43 @@ out="$(spawn)"
 is    "with both Ubuntu probes failing the run proceeds" "0" "$(rc)"
 has   "enrolment is unanswered"         "$out" "enrolment: not determined"
 has   "and disk encryption"             "$out" "disk encryption: not determined"
+
+echo "== a finding counts even when the probe that printed it then failed =="
+# The other side of the rule. Enrolment that was named is enrolment, and dropping it over
+# an exit status would let \`unmanaged\` through on a managed machine.
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" yes-fails)"; SP_STAGE="$(stage yes-fails)"; SP_ARGS="$UNMANAGED"
+SP_HOME="$T/home-yes-fails"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" profiles 'MDM enrollment: Yes'
+out="$(spawn)"
+is     "a Yes from a failing profiles refuses" "6" "$(rc)"
+has    "naming the finding"              "$out" "the finding: enrolment: detected"
+hasnt  "and installs nothing"            "$(probe)" "CALL brew"
+absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+reset_spawn; SP_STUBS="$(fresh "$NO_AGE" realm-fails)"; SP_STAGE="$(stage realm-fails)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"; SP_HOME="$T/home-realm-fails"; mkdir -p "$SP_HOME"
+uname_stub "$SP_STUBS" Linux
+probe_fails "$SP_STUBS" realm "$FIXTURE_REALM"
+out="$(spawn)"
+is     "a domain from a failing realm refuses" "6" "$(rc)"
+has    "naming the finding"              "$out" "the finding: enrolment: detected"
+hasnt  "and installs nothing"            "$(probe)" "CALL apt-get"
+absent "and no key was written"          "$SP_HOME/.ssh/kernvex_id_ed25519"
+
+# The three findings that gate nothing follow the same rule.
+reset_spawn; SP_STUBS="$(fresh "$BIN" found-fails-mac)"; SP_STAGE="$(stage found-fails-mac)"; SP_ARGS="$UNMANAGED"
+uname_stub "$SP_STUBS" Darwin
+probe_fails "$SP_STUBS" fdesetup 'FileVault is On.'
+probe_fails "$SP_STUBS" systemextensionsctl '--- com.apple.system_extension.endpoint_security'
+out="$(spawn)"
+has    "FileVault being on"              "$out" "disk encryption: on"
+has    "an endpoint extension"           "$out" "endpoint agents: detected"
+reset_spawn; SP_STUBS="$(fresh "$BIN" found-fails-linux)"; SP_STAGE="$(stage found-fails-linux)"; SP_ARGS="$UNMANAGED"
+SP_OSR="$OSR_NOBLE"
+uname_stub "$SP_STUBS" Linux
+probe_fails "$SP_STUBS" lsblk crypt
+has    "and an encrypted volume"         "$(spawn)" "disk encryption: on"
 
 echo "== the macOS version is printed only when it is a plain version number =="
 VSTAGE="$(stage version)"; VBIN="$T/bin-version"; mkdir -p "$VBIN"
