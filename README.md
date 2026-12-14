@@ -76,12 +76,6 @@ terminal. What a caller with genuinely no terminal would need, and why it is
 deliberately unused, is in
 [ADDING_AN_IDENTITY.md](ADDING_AN_IDENTITY.md#the-non-interactive-route-and-why-it-is-unused).
 
-One correction belongs with this. `vault-open.sh`'s header, and the paragraph that used
-to stand here, say `age` has no passphrase-file or environment mechanism at all. **That
-claim is wrong**, and it was wrong when it was written. The helper is the canonical copy
-and is carried verbatim, so correcting its header is a change of its own rather than a
-local edit; what replaces the claim is the runbook section linked above.
-
 ## Tests
 
 ```bash

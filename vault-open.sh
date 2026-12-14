@@ -61,12 +61,14 @@
 # no `--output` writes the plaintext to standard output, where it lands in a log, a
 # scrollback or a pipe. Neither form is constructible through this file.
 #
-# A PASSPHRASE FILE IS AN ansible-vault MECHANISM ONLY. age(1) documents no flag and
-# no environment variable for one — "the passphrase will be requested interactively" —
-# so a caller handing one to an age vault is asking for something that does not exist.
-# That is refused by name instead of dropped, because dropping it would fall back to
-# an interactive prompt, and an interactive prompt inside an unattended run hangs
-# rather than fails.
+# A PASSPHRASE FILE IS PASSED TO ansible-vault ONLY. `age` itself has no flag and no
+# environment variable for one: age(1) says "the passphrase will be requested
+# interactively". There is a way round the prompt, `age-plugin-batchpass`, a first-party
+# plugin released with age v1.3.0, and it is deliberately not used here. The canonical
+# repo's ADDING_AN_IDENTITY.md says why. So a passphrase file for an age vault is
+# refused by name instead of dropped, because dropping it would fall back to an
+# interactive prompt, and an interactive prompt inside an unattended run hangs rather
+# than fails.
 #
 # CLEANUP IS ASYMMETRIC BECAUSE THE TOOLS ARE. `ansible-vault` writes no output file
 # when a decrypt fails. age(1) says the opposite in as many words: "If an error occurs
@@ -83,7 +85,7 @@
 #   1   the decryptor ran and failed (a wrong passphrase, a corrupt vault)
 #   2   the vault's format was not recognised, or the file is not readable
 #   3   the tool that format needs is not on PATH
-#   4   a passphrase file was supplied for a format that has no such mechanism
+#   4   a passphrase file was supplied for an age vault, which is not supported here
 #   64  called wrongly (missing argument), which is a defect in the caller
 #
 # 1 and 3 are deliberately distinct: a wrong passphrase is retried by the person at
@@ -157,8 +159,9 @@ vault_decrypt() {
       ;;
     age)
       if [ -n "$passfile" ]; then
-        echo "vault: $file is age ciphertext, and age has no passphrase-file option —" >&2
-        echo "       its passphrase is requested interactively. Re-run without one, at a" >&2
+        echo "vault: $file is age ciphertext. age itself has no passphrase-file option," >&2
+        echo "       and the plugin that can read one is deliberately not used here, so the" >&2
+        echo "       passphrase is requested interactively. Re-run without the file, at a" >&2
         echo "       terminal. Nothing was decrypted." >&2
         return 4
       fi
