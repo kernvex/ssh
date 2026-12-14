@@ -93,9 +93,11 @@ fi
 #
 # ansible is auto-installed because that is the format every existing vault is in and
 # the brew path is the one already in use here. `age` is NOT auto-installed: putting
-# it on the machine belongs to the bootstrap script that runs before this one, and a
-# second installer competing for the same job is how two of them end up disagreeing.
-# So a missing `age` refuses by name.
+# it on the machine belongs to init.sh, which runs before this script, and a second
+# installer competing for the same job is how two of them end up disagreeing. So a
+# missing `age` refuses by name and points there.
+#
+# A tool that is missing is exit 3, which is vault-open.sh's number for it.
 VAULT_FORMAT="$(vault_format "$VAULT_FILE")" || exit $?
 if ! command -v "$VAULT_FORMAT" >/dev/null 2>&1; then
   case "$VAULT_FORMAT" in
@@ -106,16 +108,16 @@ if ! command -v "$VAULT_FORMAT" >/dev/null 2>&1; then
         if command -v fish >/dev/null 2>&1; then
           SHELL="$(command -v fish)" export SHELL
         fi
-        brew install ansible
+        brew install ansible || { echo "Homebrew could not install ansible." >&2; exit 3; }
       else
         echo "Install ansible (provides ansible-vault) first." >&2
-        exit 1
+        exit 3
       fi
       ;;
     *)
       echo "$VAULT_FILE is $VAULT_FORMAT ciphertext and \`$VAULT_FORMAT\` is not installed." >&2
-      echo "Install it and re-run; nothing was decrypted." >&2
-      exit 1
+      echo "init.sh, beside this script, installs it. Nothing was decrypted." >&2
+      exit 3
       ;;
   esac
 fi

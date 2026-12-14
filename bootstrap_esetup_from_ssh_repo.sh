@@ -18,13 +18,13 @@ ES_SETUP_DIR="${ESETUP_DIR:-$HOME/kernvex/esetup}"
 VAULT_FILE="./id_ed25519.vault"
 ESETUP_SSH_IDENTITY="${ESETUP_SSH_IDENTITY:-$HOME/.ssh/kernvex_id_ed25519}"
 
-# NO PASSPHRASE IS ACCEPTED OR FORWARDED. This is the one command a machine with
-# nothing on it is set up with, so a flag here put the vault's passphrase into the
-# argv of the longest-running process of the whole setup, where `ps` reads it for every
-# account on the box — and then into a temporary file the decryptor wrote for
-# `ansible-vault`. The passphrase is typed at the prompt the decryptor raises. The
-# route an unattended caller would need, and why it is deliberately not wired up, are
-# in ADDING_AN_IDENTITY.md under "The non-interactive route, and why it is unused".
+# NO PASSPHRASE IS ACCEPTED OR FORWARDED. This script runs until the whole setup is done,
+# the clone and the installer included, so a flag here kept the vault's passphrase in a
+# process's argv for all of that time, where `ps` reads it for every account on the box
+# — and then in a temporary file the decryptor wrote for `ansible-vault`. The passphrase
+# is typed at the prompt the decryptor raises. The route an unattended caller would need,
+# and why it is deliberately not wired up, are in ADDING_AN_IDENTITY.md under "The
+# non-interactive route, and why it is unused".
 
 SKIP_DECRYPT=0
 SKIP_RUN_SETUP=0
@@ -122,9 +122,9 @@ ensure_brew() {
 # make.
 #
 # Only `ansible-vault` is installed from here. An `age` vault refuses by name instead,
-# because installing `age` belongs to the machine-layer init script that runs before
-# this one, and two installers racing for one tool is how they end up disagreeing
-# about which version is on the machine.
+# because installing `age` belongs to init.sh, which runs before this one, and two
+# installers racing for one tool is how they end up disagreeing about which version is
+# on the machine. A tool that is missing is exit 3, as it is in vault-open.sh.
 #
 # NOT skipped under --skip-decrypt, deliberately, and this is the one place the old
 # behaviour is worth keeping rather than tidying. `--skip-decrypt` means this script
@@ -157,12 +157,12 @@ ensure_vault_tool() {
       if command -v fish >/dev/null 2>&1; then
         SHELL="$(command -v fish)" export SHELL
       fi
-      brew install ansible
+      brew install ansible || { log_error "Homebrew could not install ansible."; exit 3; }
       ;;
     *)
       log_error "$VAULT_FILE is $fmt ciphertext and \`$fmt\` is not installed."
-      log_error "Install it and re-run; nothing was decrypted."
-      exit 1
+      log_error "init.sh, beside this script, installs it. Nothing was decrypted."
+      exit 3
       ;;
   esac
 }
