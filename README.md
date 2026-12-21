@@ -10,7 +10,7 @@ This repo contains an encrypted payload for a **dedicated** SSH private key at *
 Bootstrap and `esetup/setup.sh` set **per-repository** `git config core.sshCommand` on:
 
 - `~/kernvex/dotfiles` (submodules: `kickstart.nvim`, `tmux-sessionizer`)
-- `~/kernvex/esetup` (after clone, in the bootstrap script)
+- the esetup directory, `~/kernvex/esetup` unless `--esetup-dir` names another (in the bootstrap script, after the clone or on a checkout it keeps; see [below](#an-esetup-checkout-that-already-exists) for a checkout whose `.git` is a file)
 
 That limits use of this key to those repos only. Your normal `ssh`, `scp`, and other Git repos keep using `~/.ssh/config` and the agent as before.
 
@@ -244,3 +244,33 @@ Environment:
 - `ESETUP_SSH_IDENTITY` — same meaning as `--output-key`
 
 Tip: clone this repo under `~/kernvex/ssh` so everything lives in `~/kernvex/`.
+
+#### An esetup checkout that already exists
+
+The default, `~/kernvex/esetup`, is the standalone layout: the bootstrap clones esetup
+there. When esetup is already checked out somewhere else, for example as a component of a
+larger checkout, point the bootstrap at it with `--esetup-dir DIR` or `ESETUP_DIR=DIR`.
+What it then does depends on `DIR/.git`, and `test -d DIR/.git` tells you which case you
+are in.
+
+- **`DIR/.git` is a directory** (an ordinary clone). The bootstrap asks whether to replace
+  it, defaulting to No.
+  - **No**, or no answer at all (an empty line, or stdin at end of file), keeps the
+    checkout exactly as it is: nothing is fetched or pulled and its remote is not switched
+    to SSH. If the decrypted key exists, `core.sshCommand` is written into that
+    checkout's git config, as it is after a fresh clone. Its `setup.sh` then runs, unless
+    `--skip-setup` was given.
+  - **Yes** runs `rm -rf DIR`, uncommitted and unpushed work included, and clones esetup
+    into `DIR` again from `--esetup-url`.
+- **`DIR/.git` is a file**, as it is in a git submodule and in a linked worktree. The
+  bootstrap only recognises a checkout by a `.git` *directory*, so it does not ask
+  anything: it goes straight to `git clone`, which refuses because `DIR` is not empty, and
+  the script stops there with git's `already exists and is not an empty directory` error.
+  Nothing in `DIR` is changed or deleted. By then the decrypt step has already run, so
+  the key is in place, but `core.sshCommand` is not set on `DIR` and `setup.sh` has not
+  run. No option skips the clone (`--skip-setup` still clones), so for such a checkout run
+  its `setup.sh` yourself, with the `ESETUP_SSH_IDENTITY` and `TARGET_DOTFILES` the
+  bootstrap would have exported.
+
+A directory that exists with no `.git` at all behaves the same way: an empty one is cloned
+into, and a non-empty one stops the run at `git clone`.

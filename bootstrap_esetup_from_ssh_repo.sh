@@ -69,6 +69,16 @@ Options:
 Env:
   ESETUP_DIR                Override esetup clone dir (same as --esetup-dir; default ~/kernvex/esetup)
   ESETUP_SSH_IDENTITY       Same as --output-key if set (default ~/.ssh/kernvex_id_ed25519)
+
+An esetup checkout that already exists elsewhere:
+  Point --esetup-dir (or ESETUP_DIR) at it. What happens depends on DIR/.git:
+  - DIR/.git is a directory: you are asked whether to replace it (default No).
+    No (or no answer) keeps it as it is, with no fetch and no remote change,
+    and its setup.sh runs as usual.
+    Yes deletes DIR entirely, uncommitted work included, and clones it again.
+  - DIR/.git is a file (a submodule or a linked worktree): it is not recognised as
+    a checkout. git clone refuses the non-empty directory and the script stops
+    there, after the decrypt step and before setup.sh runs.
 HELP
 }
 

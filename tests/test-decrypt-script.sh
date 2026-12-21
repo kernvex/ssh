@@ -371,6 +371,11 @@ has "the vault file"                   "$help" "--vault-file"
 has "the output key"                   "$help" "--output-key"
 has "and both skips"                   "$help" "--skip-setup"
 hasnt "while advertising no passphrase flag" "$help" "vault-pass"
+# --esetup-dir can name a checkout that already exists. The help says what happens to
+# one, in both shapes: a `.git` directory is offered for replacement and kept by
+# default, and a `.git` file (a submodule, a linked worktree) stops the clone.
+has "an existing checkout is kept by default"  "$help" "default No"
+has "and a .git file stops the run"           "$help" "DIR/.git is a file"
 
 echo "== and the call it forwards carries the vault and the key path, and nothing else =="
 # The TIGHTENED side, and the only case that sees the forwarded argv. A STAGED copy,
